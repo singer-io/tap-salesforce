@@ -1,4 +1,5 @@
 import datetime
+import itertools
 import json
 import re
 import threading
@@ -12,6 +13,7 @@ import singer.utils as singer_utils
 from singer import metadata, metrics
 
 from tap_salesforce.salesforce.bulk import Bulk
+from tap_salesforce.salesforce.bulk_prefetch import BulkPrefetcher
 from tap_salesforce.salesforce.rest import Rest, API_VERSION
 from tap_salesforce.salesforce.exceptions import (
     TapSalesforceException,
@@ -27,6 +29,7 @@ REFRESH_TOKEN_EXPIRATION_PERIOD = 900
 BULK_API_TYPE = "BULK"
 REST_API_TYPE = "REST"
 BATCH_DESCRIBE_SIZE = 25
+MAX_BULK_PREFETCH_STREAMS = 10
 
 STRING_TYPES = set([
     'id',
@@ -226,7 +229,8 @@ class Salesforce():
                  api_type=None,
                  lookback_window=None,
                  config_path=None,
-                 instance_url=None):
+                 instance_url=None,
+                 bulk_prefetch_streams=None):
         self.api_type = api_type.upper() if api_type else None
         self.refresh_token = refresh_token
         self.token = token
@@ -250,14 +254,52 @@ class Salesforce():
         self.select_fields_by_default = select_fields_by_default is True or (isinstance(select_fields_by_default, str) and select_fields_by_default.lower() == 'true')
         self.default_start_date = default_start_date
         self.rest_requests_attempted = 0
+        self._request_count_lock = threading.Lock()
         self.jobs_completed = 0
         self.login_timer = None
         self.data_url = "{}/services/data/v{}.0/{}"
         self.pk_chunking = False
         self.lookback_window = lookback_window
+        self.bulk_prefetch_streams = self._parse_bulk_prefetch_streams(bulk_prefetch_streams)
+        self.bulk_prefetcher = None
 
         # validate start_date
         singer_utils.strptime_to_utc(default_start_date)
+
+    @staticmethod
+    def _parse_bulk_prefetch_streams(value):
+        if value is None or value == '':
+            return 0
+        try:
+            streams_ahead = int(value)
+        except (TypeError, ValueError) as ex:
+            raise TapSalesforceException(
+                "bulk_prefetch_streams must be an integer between 0 and {}, was: {}".format(
+                    MAX_BULK_PREFETCH_STREAMS, value)) from ex
+        if not 0 <= streams_ahead <= MAX_BULK_PREFETCH_STREAMS:
+            raise TapSalesforceException(
+                "bulk_prefetch_streams must be an integer between 0 and {}, was: {}".format(
+                    MAX_BULK_PREFETCH_STREAMS, value))
+        return streams_ahead
+
+    def prefetch_bulk_jobs(self, catalog_entries, state):
+        """Start the Bulk jobs of the given streams and of the next `bulk_prefetch_streams`
+        streams after the first one, so Salesforce builds them while earlier ones are read."""
+        if self.api_type != BULK_API_TYPE or not self.bulk_prefetch_streams:
+            return
+        if self.bulk_prefetcher is None:
+            self.bulk_prefetcher = BulkPrefetcher(Bulk(self))
+        for catalog_entry in itertools.islice(catalog_entries, self.bulk_prefetch_streams + 1):
+            self.bulk_prefetcher.prefetch(catalog_entry, self.get_start_date(state, catalog_entry))
+
+    def take_prefetched_bulk_job(self, stream):
+        return self.bulk_prefetcher.take(stream) if self.bulk_prefetcher else None
+
+    def close(self):
+        if self.bulk_prefetcher:
+            self.bulk_prefetcher.close()
+        if self.login_timer:
+            self.login_timer.cancel()
 
     @staticmethod
     def _normalize_instance_url(instance_url):
@@ -361,7 +403,8 @@ class Salesforce():
             raise ex
 
         if resp.headers.get('Sforce-Limit-Info') is not None:
-            self.rest_requests_attempted += 1
+            with self._request_count_lock:
+                self.rest_requests_attempted += 1
             self.check_rest_quota_usage(resp.headers)
 
         return resp

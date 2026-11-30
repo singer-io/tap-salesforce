@@ -17,6 +17,7 @@ from tap_salesforce.salesforce.exceptions import (
     TapSalesforceException, TapSalesforceQuotaExceededException)
 
 BATCH_STATUS_POLLING_SLEEP = 20
+BATCH_FINAL_STATES = ['Completed', 'Failed', 'Not Processed']
 PK_CHUNKED_BATCH_STATUS_POLLING_SLEEP = 60
 ITER_CHUNK_SIZE = 1024
 DEFAULT_CHUNK_SIZE = 100000 # Max is 250000
@@ -108,14 +109,16 @@ class Bulk():
                 "Failed to write query result" in failure_message
 
     def _bulk_query(self, catalog_entry, state):
-        job_id = self._create_job(catalog_entry)
         start_date = self.sf.get_start_date(state, catalog_entry)
 
-        batch_id = self._add_batch(catalog_entry, job_id, start_date)
-
-        self._close_job(job_id)
-
-        batch_status = self._poll_on_batch_status(job_id, batch_id)
+        prefetched = self.sf.take_prefetched_bulk_job(catalog_entry['stream'])
+        if prefetched:
+            job_id, batch_id, batch_status = prefetched
+        else:
+            job_id = self._create_job(catalog_entry)
+            batch_id = self._add_batch(catalog_entry, job_id, start_date)
+            self._close_job(job_id)
+            batch_status = self._poll_on_batch_status(job_id, batch_id)
 
         if batch_status['state'] == 'Failed':
             if self._can_pk_chunk_job(batch_status['stateMessage']):
@@ -229,7 +232,7 @@ class Bulk():
         batch_status = self._get_batch(job_id=job_id,
                                        batch_id=batch_id)
 
-        while batch_status['state'] not in ['Completed', 'Failed', 'Not Processed']:
+        while batch_status['state'] not in BATCH_FINAL_STATES:
             time.sleep(BATCH_STATUS_POLLING_SLEEP)
             batch_status = self._get_batch(job_id=job_id,
                                            batch_id=batch_id)
