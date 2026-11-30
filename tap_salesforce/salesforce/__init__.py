@@ -30,6 +30,7 @@ BULK_API_TYPE = "BULK"
 REST_API_TYPE = "REST"
 BATCH_DESCRIBE_SIZE = 25
 MAX_BULK_PREFETCH_STREAMS = 10
+DEFAULT_BULK_PREFETCH_STREAMS = 3
 
 STRING_TYPES = set([
     'id',
@@ -269,7 +270,7 @@ class Salesforce():
     @staticmethod
     def _parse_bulk_prefetch_streams(value):
         if value is None or value == '':
-            return 0
+            return DEFAULT_BULK_PREFETCH_STREAMS
         try:
             streams_ahead = int(value)
         except (TypeError, ValueError, OverflowError):

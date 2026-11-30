@@ -103,7 +103,7 @@ class TestBulkPrefetch(unittest.TestCase):
 
     def test_prefetch_overlaps_waiting_and_keeps_output(self):
         serial_server = FakeBulkServer()
-        serial = run_sync(self.streams, serial_server)
+        serial = run_sync(self.streams, serial_server, bulk_prefetch_streams=0)
         server = FakeBulkServer()
         prefetched = run_sync(self.streams, server, bulk_prefetch_streams=3)
 
@@ -124,8 +124,12 @@ class TestBulkPrefetch(unittest.TestCase):
         self.assertGreater(serial_server.events.index(('create', 'S1')),
                            serial_server.events.index(('read_end', 'S0')))
 
-    def test_default_is_off(self):
+    def test_default_is_three_and_zero_turns_it_off(self):
         sf = Salesforce(default_start_date='2020-01-01T00:00:00Z', api_type='BULK')
+        self.assertEqual(sf.bulk_prefetch_streams, 3)
+
+        sf = Salesforce(default_start_date='2020-01-01T00:00:00Z', api_type='BULK',
+                        bulk_prefetch_streams=0)
         sf.prefetch_bulk_jobs(self.streams, {})
         self.assertIsNone(sf.bulk_prefetcher)
 
@@ -215,7 +219,7 @@ class TestBulkPrefetch(unittest.TestCase):
         self.assertIsNone(sf.bulk_prefetcher)
 
     def test_setting_validation(self):
-        for value, expected in [(None, 0), ('', 0), (0, 0), ('3', 3), (10, 10)]:
+        for value, expected in [(None, 3), ('', 3), (0, 0), ('3', 3), (10, 10)]:
             self.assertEqual(Salesforce._parse_bulk_prefetch_streams(value), expected)
         for value in (-1, 11, 'many', 1.5e100, float('inf')):
             with self.assertRaises(TapSalesforceException):
