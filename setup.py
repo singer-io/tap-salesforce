@@ -8,7 +8,6 @@ setup(name='tap-salesforce',
       author='Stitch',
       url='https://singer.io',
       classifiers=['Programming Language :: Python :: 3 :: Only'],
-      python_requires='>=3.9',
       py_modules=['tap_salesforce'],
       install_requires=[
           'requests==2.33.0',
