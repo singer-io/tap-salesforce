@@ -24,6 +24,7 @@ class BulkPrefetcher:
         self._futures = {}
         self._loop = None
         self._stop = None
+        self._closed = False
         self._started = threading.Event()
         self._thread = threading.Thread(target=asyncio.run, args=(self._serve(),),
                                         name="bulk-prefetch", daemon=True)
@@ -63,14 +64,8 @@ class BulkPrefetcher:
 
     async def _submit_and_poll(self, catalog_entry, start_date):
         await asyncio.to_thread(self.bulk.check_bulk_quota_usage)
-        job_id = await asyncio.to_thread(self.bulk._create_job, catalog_entry)
-        try:
-            batch_id = await asyncio.to_thread(self.bulk._add_batch, catalog_entry, job_id, start_date)
-        except BaseException:
-            LOGGER.warning("%s: Closing Bulk job %s that got no batch", catalog_entry['stream'], job_id)
-            await asyncio.to_thread(self.bulk._close_job, job_id)
-            raise
-        await asyncio.to_thread(self.bulk._close_job, job_id)
+        job_id, batch_id = await asyncio.to_thread(
+            self.bulk.submit_query_job, catalog_entry, start_date)
 
         batch_status = await asyncio.to_thread(self.bulk._get_batch, job_id, batch_id)
         while batch_status['state'] not in bulk.BATCH_FINAL_STATES:
@@ -79,5 +74,13 @@ class BulkPrefetcher:
         return job_id, batch_id, batch_status
 
     def close(self):
+        """Stop the event loop and cancel the polling of jobs that were never taken. Safe to
+        call more than once. Salesforce still builds those jobs, they are just not read."""
+        if self._closed:
+            return
+        self._closed = True
+        if self._futures:
+            LOGGER.warning("Stopping with Bulk jobs prefetched but not used for: %s",
+                           ", ".join(self._futures))
         self._loop.call_soon_threadsafe(self._stop.set)
         self._thread.join(SHUTDOWN_TIMEOUT)

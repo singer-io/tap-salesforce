@@ -272,19 +272,18 @@ class Salesforce():
             return 0
         try:
             streams_ahead = int(value)
-        except (TypeError, ValueError) as ex:
-            raise TapSalesforceException(
-                "bulk_prefetch_streams must be an integer between 0 and {}, was: {}".format(
-                    MAX_BULK_PREFETCH_STREAMS, value)) from ex
-        if not 0 <= streams_ahead <= MAX_BULK_PREFETCH_STREAMS:
+        except (TypeError, ValueError, OverflowError):
+            streams_ahead = None
+        if streams_ahead is None or not 0 <= streams_ahead <= MAX_BULK_PREFETCH_STREAMS:
             raise TapSalesforceException(
                 "bulk_prefetch_streams must be an integer between 0 and {}, was: {}".format(
                     MAX_BULK_PREFETCH_STREAMS, value))
         return streams_ahead
 
     def prefetch_bulk_jobs(self, catalog_entries, state):
-        """Start the Bulk jobs of the given streams and of the next `bulk_prefetch_streams`
-        streams after the first one, so Salesforce builds them while earlier ones are read."""
+        """Start the Bulk jobs of the first `bulk_prefetch_streams + 1` of the given streams
+        (the stream about to be read and the ones after it), so Salesforce builds them while
+        earlier streams are read."""
         if self.api_type != BULK_API_TYPE or not self.bulk_prefetch_streams:
             return
         if self.bulk_prefetcher is None:

@@ -47,7 +47,11 @@ class Bulk():
 
     def __init__(self, sf):
         # Set csv max reading size to the platform's max size available.
-        csv.field_size_limit(sys.maxsize)
+        try:
+            csv.field_size_limit(sys.maxsize)
+        except OverflowError:
+            # Windows: a C long is 32 bits, so sys.maxsize does not fit
+            csv.field_size_limit(2 ** 31 - 1)
         self.sf = sf
 
     def has_permissions(self):
@@ -115,9 +119,7 @@ class Bulk():
         if prefetched:
             job_id, batch_id, batch_status = prefetched
         else:
-            job_id = self._create_job(catalog_entry)
-            batch_id = self._add_batch(catalog_entry, job_id, start_date)
-            self._close_job(job_id)
+            job_id, batch_id = self.submit_query_job(catalog_entry, start_date)
             batch_status = self._poll_on_batch_status(job_id, batch_id)
 
         if batch_status['state'] == 'Failed':
@@ -149,6 +151,14 @@ class Bulk():
         else:
             for result in self.get_batch_results(job_id, batch_id, catalog_entry):
                 yield result
+
+    def submit_query_job(self, catalog_entry, start_date):
+        """Create a job, add the stream's query as its batch and close the job.
+        Returns (job_id, batch_id)."""
+        job_id = self._create_job(catalog_entry)
+        batch_id = self._add_batch(catalog_entry, job_id, start_date)
+        self._close_job(job_id)
+        return job_id, batch_id
 
     def _bulk_query_with_pk_chunking(self, catalog_entry, start_date):
         LOGGER.info("Retrying Bulk Query with PK Chunking")
