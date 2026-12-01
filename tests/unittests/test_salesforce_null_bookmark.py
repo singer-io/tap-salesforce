@@ -1,10 +1,32 @@
 import unittest
 from unittest import mock
-from tap_salesforce import Salesforce, metrics
+from tap_salesforce import Salesforce, build_state, metrics
 from tap_salesforce.sync import sync_records
 import json
 
 class TestNullBookmarkTesting(unittest.TestCase):
+    @mock.patch('tap_salesforce.salesforce.Salesforce.query', return_value=[{}])
+    def test_existing_full_table_version_activates_only_after_records(self, _mock_query):
+        catalog_entry = {
+            "stream": "Account",
+            "tap_stream_id": "Account",
+            "schema": {"type": "object", "properties": {}},
+            "metadata": [{"breadcrumb": [], "metadata": {"replication-method": "FULL_TABLE"}}],
+        }
+        raw_state = {"versions": {"Account": 123}}
+        state = build_state(raw_state, {"streams": [catalog_entry]})
+        self.assertEqual(state["versions"]["Account"], 123)
+
+        sf = Salesforce(default_start_date='2019-02-04T12:15:00Z', api_type="BULK")
+        sf.pk_chunking = False
+        with mock.patch('singer.write_message') as write_message:
+            sync_records(sf, catalog_entry, state, metrics.record_counter('Account'))
+
+        messages = [call.args[0] for call in write_message.call_args_list]
+        self.assertEqual([message.asdict()["type"] for message in messages],
+                         ["RECORD", "ACTIVATE_VERSION"])
+        self.assertEqual(raw_state, {"versions": {"Account": 123}})
+
     @mock.patch('tap_salesforce.salesforce.Salesforce.query', side_effect=lambda test1, test2: [])
     def test_not_null_bookmark_for_incremental_stream(self, mocked_query):
         """
