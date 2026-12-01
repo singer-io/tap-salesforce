@@ -12,6 +12,7 @@ from unittest import mock
 
 import singer.utils as singer_utils
 import backoff
+from singer import metadata
 import backoff._sync
 import requests
 import requests.adapters
@@ -76,8 +77,12 @@ class FakeBulkServer:
     def get_batch_results(self, job_id, batch_id, catalog_entry):
         self.events.append(('read_start', catalog_entry['stream']))
         time.sleep(READ_SECONDS)
+        replication_key = metadata.to_map(catalog_entry['metadata'])[()].get('replication-key')
         for i in range(0 if self.empty else 3):
-            yield {'Id': '{}-{}'.format(catalog_entry['stream'], i)}
+            record = {'Id': '{}-{}'.format(catalog_entry['stream'], i)}
+            if replication_key:
+                record[replication_key] = '2021-03-0{}T10:11:12.000000Z'.format(i + 1)
+            yield record
         self.events.append(('read_end', catalog_entry['stream']))
 
 
@@ -245,10 +250,11 @@ class TestBulkPrefetch(unittest.TestCase):
 
     def test_setting_validation(self):
         # pylint: disable=protected-access
-        for value, expected in [(None, 3), ('', 3), (0, 0), ('3', 3), (10, 10), (4.0, 4)]:
+        for value, expected in [(None, 3), ('', 3), (0, 0), ('3', 3), (' 3 ', 3), ('+4', 4),
+                                (10, 10), (4.0, 4)]:
             self.assertEqual(Salesforce._parse_bulk_prefetch_streams(value), expected)
         for value in (-1, 11, 'many', 1.5e100, float('inf'), float('nan'),
-                      -0.5, 10.9, 3.5, '3.5', True, [3]):
+                      -0.5, 10.9, 3.5, '3.5', '3.0', '1_0', '\u0663', True, [3]):
             with self.assertRaises(TapSalesforceException, msg=repr(value)):
                 Salesforce._parse_bulk_prefetch_streams(value)
 
@@ -497,3 +503,76 @@ class TestBulkPrefetch(unittest.TestCase):
         self.assertIn('batch batch1 was added', logs.output[0])
         self.assertIn('was not closed', logs.output[0])
         self.assertNotIn('no batch', logs.output[0])
+
+    def test_incremental_bookmark_with_records_is_the_last_record_with_or_without_prefetch(self):
+        streams = [make_entry('S0', replication_key='SystemModstamp'),
+                   make_entry('S1', replication_key='SystemModstamp')]
+        results = {}
+        for prefetch in (0, 1):
+            messages = run_sync(streams, FakeBulkServer(), bulk_prefetch_streams=prefetch)
+            results[prefetch] = final_bookmarks(messages)
+        for stream in ('S0', 'S1'):
+            self.assertEqual(results[1][stream]['SystemModstamp'], '2021-03-03T10:11:12.000000Z')
+        self.assertEqual(results[0], results[1])
+
+    def test_take_stops_waiting_for_a_prefetch_that_never_reports_back(self):
+        class StuckBulk:
+            def check_bulk_quota_usage(self):
+                time.sleep(3)
+
+        prefetcher = bulk_prefetch.BulkPrefetcher(StuckBulk())
+        with mock.patch.object(bulk_prefetch, 'MAX_PREFETCH_WAIT_SECONDS', 0), \
+                mock.patch.object(bulk_prefetch, 'TAKE_GRACE_SECONDS', 0.3):
+            prefetcher.prefetch(make_entry('S0'), '2020-01-01T00:00:00Z')
+            started = time.monotonic()
+            self.assertIsNone(prefetcher.take('S0'))
+            self.assertLess(time.monotonic() - started, 2)
+        self.assertIsNone(prefetcher.submitted_at('S0'))
+        prefetcher.close()
+
+    def test_finished_workers_are_not_kept(self):
+        server = FakeBulkServer()
+        sf = Salesforce(default_start_date='2020-01-01T00:00:00Z', api_type='BULK',
+                        bulk_prefetch_streams=3)
+        with contextlib.ExitStack() as stack:
+            for patch in bulk_patches(server):
+                stack.enter_context(patch)
+            sf.prefetch_bulk_jobs(self.streams, {})
+            for stream in ('S0', 'S1', 'S2', 'S3'):
+                self.assertIsNotNone(sf.take_prefetched_bulk_job(stream))
+            time.sleep(0.2)
+            self.assertEqual(len(sf.bulk_prefetcher._workers), 0)  # pylint: disable=protected-access
+            sf.close()
+
+    def test_no_request_is_sent_after_close_returns_under_load(self):
+        """Many prefetches polling while close() is called at an arbitrary moment: once close()
+        has returned, the number of requests that reached the connection no longer changes."""
+        # pylint: disable=protected-access
+        sent = []
+        response = requests.Response()
+        response.status_code = 200
+        response._content = b'{"id": "job1", "state": "InProgress"}'  # pylint: disable=protected-access
+
+        def connection_send(*_, **__):
+            sent.append(time.monotonic())
+            time.sleep(0.01)
+            return response
+
+        sf = Salesforce(default_start_date='2020-01-01T00:00:00Z', api_type='BULK',
+                        bulk_prefetch_streams=10)
+        sf.instance_url = 'https://example.invalid'
+        sf.access_token = 'token'
+        entries = [make_entry('S{}'.format(i)) for i in range(11)]
+        with mock.patch.object(requests.adapters.HTTPAdapter, 'send', side_effect=connection_send), \
+                mock.patch.object(sf, '_build_query_string', return_value='SELECT Id FROM S'), \
+                mock.patch('tap_salesforce.salesforce.Bulk.check_bulk_quota_usage'), \
+                mock.patch('tap_salesforce.salesforce.bulk.BATCH_STATUS_POLLING_SLEEP', 0.01), \
+                mock.patch('tap_salesforce.salesforce.Bulk._add_batch', return_value='batch'), \
+                mock.patch('tap_salesforce.salesforce.Bulk._close_job'):
+            sf.prefetch_bulk_jobs(entries, {})
+            time.sleep(0.3)
+            sf.close()
+            sent_when_closed = len(sent)
+            time.sleep(0.5)
+        self.assertGreater(sent_when_closed, 0)
+        self.assertEqual(len(sent), sent_when_closed)

@@ -278,11 +278,10 @@ class Salesforce():
         streams_ahead = None
         if isinstance(value, float) and value.is_integer():
             streams_ahead = int(value)
-        elif isinstance(value, (int, str)) and not isinstance(value, bool):
-            try:
-                streams_ahead = int(value)
-            except ValueError:
-                pass
+        elif isinstance(value, int) and not isinstance(value, bool):
+            streams_ahead = value
+        elif isinstance(value, str) and re.fullmatch(r'\s*[+-]?[0-9]+\s*', value):
+            streams_ahead = int(value)
         if streams_ahead is None or not 0 <= streams_ahead <= MAX_BULK_PREFETCH_STREAMS:
             raise TapSalesforceException(
                 "bulk_prefetch_streams must be an integer between 0 and {}, was: {}".format(

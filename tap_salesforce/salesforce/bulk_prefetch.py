@@ -16,6 +16,9 @@ SHUTDOWN_TIMEOUT = 5
 # Upper bound for one prefetched export. When it is exceeded the prefetch is given up (and
 # logged) and the stream submits its own job, so a stuck job cannot hold the loop forever.
 MAX_PREFETCH_WAIT_SECONDS = 6 * 60 * 60
+# Extra time take() gives the prefetch (its requests have their own timeouts) before it stops
+# waiting, so a prefetch that never reports back cannot block the sync forever.
+TAKE_GRACE_SECONDS = 15 * 60
 
 # Set on a prefetch worker thread: the RequestGate of its prefetcher.
 _worker_state = threading.local()
@@ -67,6 +70,7 @@ class GatedAdapter(requests.adapters.HTTPAdapter):
             gate.enter()
         return super().send(request, **kwargs)
 
+
 class BulkPrefetcher: # pylint: disable=too-many-instance-attributes
     """Submits Bulk jobs for upcoming streams and waits for them to be built by Salesforce
     while the current stream is being read.
@@ -78,9 +82,8 @@ class BulkPrefetcher: # pylint: disable=too-many-instance-attributes
 
     close() closes the request gate: no further call is started, no request is sent after it
     (see GatedAdapter), the retries of a request in flight stop, and close() waits a bounded time
-    for those requests to end. A daemon thread
-    that is still blocked after that is not joined at interpreter exit, so it cannot keep the
-    process alive.
+    for those requests to end. A daemon thread that is still blocked after that is not joined at
+    interpreter exit, so it cannot keep the process alive.
     """
 
     def __init__(self, bulk_client):
@@ -124,6 +127,7 @@ class BulkPrefetcher: # pylint: disable=too-many-instance-attributes
                 loop.call_soon_threadsafe(deliver, outcome, error)
             except RuntimeError:
                 pass # the loop is already closed, nobody is waiting for the result
+            self._workers.discard(threading.current_thread())
 
         thread = threading.Thread(target=worker, name="bulk-prefetch-http", daemon=True)
         self._workers.add(thread)
@@ -157,8 +161,9 @@ class BulkPrefetcher: # pylint: disable=too-many-instance-attributes
         if future is None:
             return None
         try:
-            return future.result()
+            return future.result(timeout=MAX_PREFETCH_WAIT_SECONDS + TAKE_GRACE_SECONDS)
         except Exception as ex: # pylint: disable=broad-except
+            future.cancel()
             self._submitted_at.pop(stream, None)
             LOGGER.warning("%s: Bulk job prefetch failed (%s), submitting the job again",
                            stream, ex)
@@ -202,7 +207,10 @@ class BulkPrefetcher: # pylint: disable=too-many-instance-attributes
             LOGGER.warning("Stopping with Bulk jobs prefetched but not used for: %s",
                            ", ".join(self._futures))
         self._gate.close()
-        self._loop.call_soon_threadsafe(self._stop.set)
+        try:
+            self._loop.call_soon_threadsafe(self._stop.set)
+        except RuntimeError:
+            pass # the event loop already ended
 
         deadline = time.monotonic() + SHUTDOWN_TIMEOUT
         self._thread.join(SHUTDOWN_TIMEOUT)
