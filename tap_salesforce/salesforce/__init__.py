@@ -18,6 +18,7 @@ from tap_salesforce.salesforce.rest import Rest, API_VERSION
 from tap_salesforce.salesforce.exceptions import (
     TapSalesforceException,
     TapSalesforceQuotaExceededException,
+    TapSalesforcePrefetchStopped,
     Client406Error)
 
 LOGGER = singer.get_logger()
@@ -379,6 +380,11 @@ class Salesforce():
                           giveup=lambda _exception: shutdown_requested(),
                           on_backoff=log_backoff_attempt)
     def _make_request(self, http_method, url, headers=None, body=None, stream=False, params=None):
+        # Checked before every attempt, so a retry that was waiting in backoff when the prefetcher
+        # shut down does not send a request after it
+        if shutdown_requested():
+            raise TapSalesforcePrefetchStopped(
+                "Bulk prefetch is shutting down, {} {} was not sent".format(http_method, url))
         request_timeout = 5 * 60 # 5 minute request timeout
         try:
             if http_method == "GET":

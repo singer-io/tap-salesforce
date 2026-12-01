@@ -11,12 +11,14 @@ import unittest
 from unittest import mock
 
 import singer.utils as singer_utils
+import backoff
+import backoff._sync
 import requests
 
 from tap_salesforce import Salesforce, bulk_jobs_to_prefetch, do_sync
 from tap_salesforce.salesforce import bulk_prefetch
 from tap_salesforce.salesforce.exceptions import (
-    TapSalesforceException, TapSalesforceQuotaExceededException)
+    TapSalesforceException, TapSalesforceQuotaExceededException, TapSalesforcePrefetchStopped)
 
 BUILD_SECONDS = 0.3
 READ_SECONDS = 0.3
@@ -350,18 +352,76 @@ class TestBulkPrefetch(unittest.TestCase):
         # pylint: disable=protected-access
         sf = Salesforce(default_start_date='2020-01-01T00:00:00Z', api_type='BULK')
         sf.session = mock.MagicMock()
-        sf.session.get.side_effect = requests.exceptions.ConnectionError('down')
         shutdown = threading.Event()
+
+        def fail_while_closing(*_, **__):
+            shutdown.set()  # the prefetcher closes while this request is in flight
+            raise requests.exceptions.ConnectionError('down')
+
+        sf.session.get.side_effect = fail_while_closing
 
         def request_on_worker_thread():
             bulk_prefetch._worker_state.shutdown = shutdown
             with self.assertRaises(requests.exceptions.ConnectionError):
                 sf._make_request('GET', 'https://example.invalid/limits')
 
-        shutdown.set()
         worker = threading.Thread(target=request_on_worker_thread)
         worker.start()
         worker.join(10)
 
         self.assertFalse(worker.is_alive())
         self.assertEqual(sf.session.get.call_count, 1)
+
+    def test_a_retry_that_was_waiting_in_backoff_sends_no_request_after_shutdown(self):
+        # pylint: disable=protected-access
+        sf = Salesforce(default_start_date='2020-01-01T00:00:00Z', api_type='BULK')
+        sf.session = mock.MagicMock()
+        sf.session.get.side_effect = requests.exceptions.ConnectionError('down')
+        shutdown = threading.Event()
+
+        def backoff_pause(_seconds):
+            shutdown.set()  # the prefetcher closes while the retry is waiting
+
+        def request_on_worker_thread():
+            bulk_prefetch._worker_state.shutdown = shutdown
+            with self.assertRaises(TapSalesforcePrefetchStopped):
+                sf._make_request('GET', 'https://example.invalid/limits')
+
+        with mock.patch.object(backoff._sync.time, 'sleep', side_effect=backoff_pause):
+            worker = threading.Thread(target=request_on_worker_thread)
+            worker.start()
+            worker.join(10)
+
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(sf.session.get.call_count, 1)
+
+    def test_no_request_is_started_after_close(self):
+        """A job creation that finishes after close() returns must not be followed by the batch
+        and close-job requests."""
+        # pylint: disable=protected-access
+        sf = Salesforce(default_start_date='2020-01-01T00:00:00Z', api_type='BULK',
+                        bulk_prefetch_streams=1)
+        sf.instance_url = 'https://example.invalid'
+        sf.access_token = 'token'
+        in_flight, release = threading.Event(), threading.Event()
+        response = mock.MagicMock(status_code=200, headers={})
+        response.json.return_value = {'id': 'job1'}
+
+        def post(*_, **__):
+            in_flight.set()
+            release.wait(10)
+            return response
+
+        sf.session = mock.MagicMock()
+        sf.session.post.side_effect = post
+        with mock.patch('tap_salesforce.salesforce.Bulk.check_bulk_quota_usage'), \
+                mock.patch.object(sf, '_build_query_string', return_value='SELECT Id FROM S0'), \
+                mock.patch.object(bulk_prefetch, 'SHUTDOWN_TIMEOUT', 0.2):
+            sf.prefetch_bulk_jobs([make_entry('S0')], {})
+            self.assertTrue(in_flight.wait(5))
+            sf.close()  # returns while the job creation is still in flight
+            release.set()
+            for worker in list(sf.bulk_prefetcher._workers):
+                worker.join(5)
+
+        self.assertEqual(sf.session.post.call_count, 1)  # only the job creation

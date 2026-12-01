@@ -14,7 +14,7 @@ import xmltodict
 
 from tap_salesforce.salesforce.rest import API_VERSION
 from tap_salesforce.salesforce.exceptions import (
-    TapSalesforceException, TapSalesforceQuotaExceededException)
+    TapSalesforceException, TapSalesforceQuotaExceededException, TapSalesforcePrefetchStopped)
 
 BATCH_STATUS_POLLING_SLEEP = 20
 BATCH_FINAL_STATES = ['Completed', 'Failed', 'Not Processed']
@@ -156,8 +156,13 @@ class Bulk():
         """Create a job, add the stream's query as its batch and close the job.
         Returns (job_id, batch_id)."""
         job_id = self._create_job(catalog_entry)
-        batch_id = self._add_batch(catalog_entry, job_id, start_date)
-        self._close_job(job_id)
+        try:
+            batch_id = self._add_batch(catalog_entry, job_id, start_date)
+            self._close_job(job_id)
+        except TapSalesforcePrefetchStopped:
+            LOGGER.warning("%s: the tap is stopping, Bulk job %s was created but is left open "
+                           "without a batch", catalog_entry['stream'], job_id)
+            raise
         return job_id, batch_id
 
     def _bulk_query_with_pk_chunking(self, catalog_entry, start_date):
