@@ -417,9 +417,10 @@ def do_sync(sf, catalog, state):
             # records under it -- would tell version-aware targets to make
             # that empty version current, discarding any existing data for
             # the stream. sync_records() (sync.py) already defers writing
-            # the ACTIVATE_VERSION message and advancing the stream version
-            # until its query loop completes successfully, so full-table
-            # activation is left entirely to that trailing logic.
+            # the initial ACTIVATE_VERSION until its first record, and
+            # always activates after successful completion, including an
+            # empty result. No version is activated if the query fails before
+            # its first record.
             if replication_key:
                 singer.write_message(activate_version_message)
                 set_stream_version(catalog_entry, state, stream_version)

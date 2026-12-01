@@ -120,15 +120,11 @@ def sync_stream(sf, catalog_entry, state):
             sync_records(sf, catalog_entry, state, counter)
             singer.write_state(state)
         except TapSalesforceStreamUnavailableException as ex:
-            # The stream is entirely unqueryable for this org's current
-            # environment/licensing (see Bulk.query()'s docstring/comments).
-            # This exception unwound sync_records()'s `for rec in
-            # sf.query(...)` loop before it reached its trailing
-            # bookmark/ACTIVATE_VERSION completion code, so state was left
-            # untouched for this stream rather than being advanced based on
-            # an empty result. Log and return normally (instead of
-            # re-raising) so do_sync()'s per-stream loop continues on to the
-            # next selected stream instead of aborting the whole sync.
+            if counter.value:
+                LOGGER.critical("%s: Query failed after %s records; refusing to skip a partial stream. %s",
+                                stream, counter.value, ex)
+                raise
+            # Only an unavailable stream with no processed records is safe to skip.
             LOGGER.warning("%s: Skipping stream for this sync. %s", stream, ex)
             singer.write_state(state)
         except RequestException as ex:
