@@ -110,8 +110,15 @@ def build_state(raw_state, catalog):
             if replication_key_value is not None:
                 state = singer.set_bookmark(
                     state, tap_stream_id, replication_key, replication_key_value)
-        elif replication_method == 'FULL_TABLE' and version is None:
-            state = set_stream_version(catalog_entry, state, None)
+        elif replication_method == 'FULL_TABLE':
+            # A prior incremental bookmark identifies a switch to full-table replication.
+            replication_keys = catalog_metadata.get((), {}).get('valid-replication-keys', [])
+            was_incremental = any(
+                singer.get_bookmark(raw_state, tap_stream_id, key) is not None
+                for key in replication_keys
+            )
+            if version is None or was_incremental:
+                state = set_stream_version(catalog_entry, state, None)
 
     return state
 

@@ -6,6 +6,36 @@ import json
 
 class TestNullBookmarkTesting(unittest.TestCase):
     @mock.patch('tap_salesforce.salesforce.Salesforce.query', return_value=[{}])
+    def test_switch_to_full_table_activates_before_records(self, _mock_query):
+        catalog_entry = {
+            "stream": "Account",
+            "tap_stream_id": "Account",
+            "schema": {"type": "object", "properties": {}},
+            "metadata": [{"breadcrumb": [], "metadata": {
+                "replication-method": "FULL_TABLE",
+                "valid-replication-keys": ["SystemModstamp"],
+            }}],
+        }
+        raw_state = {
+            "versions": {"Account": 123},
+            "bookmarks": {"Account": {"SystemModstamp": "2026-01-01T00:00:00Z"}},
+        }
+        state = build_state(raw_state, {"streams": [catalog_entry]})
+        self.assertNotIn("Account", state.get("versions", {}))
+
+        sf = Salesforce(default_start_date='2019-02-04T12:15:00Z', api_type="BULK")
+        sf.pk_chunking = False
+        with mock.patch('singer.write_message') as write_message:
+            sync_records(sf, catalog_entry, state, metrics.record_counter('Account'))
+
+        messages = [call.args[0].asdict() for call in write_message.call_args_list]
+        self.assertEqual([message["type"] for message in messages],
+                         ["ACTIVATE_VERSION", "RECORD", "ACTIVATE_VERSION"])
+        self.assertEqual(len({message["version"] for message in messages}), 1)
+        self.assertNotEqual(messages[0]["version"], 123)
+        self.assertEqual(raw_state["versions"]["Account"], 123)
+
+    @mock.patch('tap_salesforce.salesforce.Salesforce.query', return_value=[{}])
     def test_existing_full_table_version_activates_only_after_records(self, _mock_query):
         catalog_entry = {
             "stream": "Account",
