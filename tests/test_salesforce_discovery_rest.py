@@ -30,8 +30,8 @@ class DiscoveryTest(SalesforceBaseTest):
         #      When bug is addressed fix the marked lines
         missing_streams = {'DataAssetUsageTrackingInfo', 'DataAssetSemanticGraphEdge'}
 
-        # These streams are no longer returned by discovery for the test org (the org
-        # changed, master fails the same way), so they cannot be asserted on.
+        # These streams are no longer returned by discovery for the test org,
+        # so they cannot be asserted on.
         missing_streams |= {
             'AssociatedLocationHistory', 'ExtlClntAppSamplePlcyCnfg', 'ExtlClntAppSampleSettings'
         }

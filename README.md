@@ -66,13 +66,11 @@ The `api_type` is used to switch the behavior of the tap between using Salesforc
 
 The `lookback_window` (in seconds) subtracts the desired amount of seconds from the bookmark to sync past data. Recommended value: 10 seconds.
 
-The optional `bulk_prefetch_streams` (integer `0`-`10`, default `3`, `BULK` only) makes the tap submit the Bulk jobs of the next N selected streams while the current stream is being read, so Salesforce builds their exports in the background instead of the tap waiting for each one in turn. If it is not set, the tap uses `3`. Set it to `0` to turn this off and run one Bulk job at a time.
+The optional `bulk_prefetch_streams` (integer `0`-`10`, default `3`, `BULK` only) makes the tap submit the Bulk jobs of the next N streams while the current stream is being read, so the wait for Salesforce to build each export overlaps with reading. Set it to `0` to run one Bulk job at a time.
 
-- Streams are still read and written one at a time in catalog order, and each stream still uses one Bulk job, so the output, state and number of Bulk jobs do not change.
-- Up to N+1 Bulk queries run at the same time on the org (4 with the default), so lower the value (or use `0`) if the org runs other Bulk workloads or has tight API limits.
-- Why `3`: in a full load of 981 objects (dev org), values of 3, 7 and 10 finished in about the same time (1290-1302 s, 1301 s and 1257 s) against 3493 s with `0`, so going higher than 3 adds load on the org for little or no gain. The best value depends on how long Salesforce takes to build the exports and on how long each stream takes to read, so tune it for your org if needed.
-- The per-run quota check (`quota_percent_per_run`) counts finished jobs only, so it can be overshot by up to N jobs.
-- If the sync stops early, jobs that were already submitted are still built by Salesforce but not read.
+- Streams are still read and written one at a time in catalog order, with the same output, state and number of Bulk jobs.
+- Up to N+1 Bulk queries run at the same time (4 by default), so lower the value if the org runs other Bulk workloads.
+- `quota_percent_per_run` counts finished jobs only, so it can be overshot by up to N jobs.
 
 ## Run Discovery
 

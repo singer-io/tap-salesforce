@@ -24,7 +24,7 @@ class SFBaseTest(BaseCase):
     # default start date which can be overridden in the tests
     start_date = '2000-11-23T00:00:00Z'
     partitioned_streams = {}
-    # The test org no longer returns these streams from discovery (master fails the same way)
+    # The test org no longer returns these streams from discovery
     streams_missing_from_org = {
         'AssociatedLocationHistory', 'ExtlClntAppSamplePlcyCnfg', 'ExtlClntAppSampleSettings'
     }
