@@ -2,11 +2,13 @@
 import asyncio
 import threading
 import time
+import requests.adapters
 import singer
 import singer.utils as singer_utils
 
 from tap_salesforce.salesforce import bulk
-from tap_salesforce.salesforce.exceptions import TapSalesforceException
+from tap_salesforce.salesforce.exceptions import (
+    TapSalesforceException, TapSalesforcePrefetchStopped)
 
 LOGGER = singer.get_logger()
 # How long close() waits for the event loop and for requests still in flight.
@@ -15,16 +17,55 @@ SHUTDOWN_TIMEOUT = 5
 # logged) and the stream submits its own job, so a stuck job cannot hold the loop forever.
 MAX_PREFETCH_WAIT_SECONDS = 6 * 60 * 60
 
-# Set on a prefetch worker thread: the Event of its prefetcher, which close() sets.
+# Set on a prefetch worker thread: the RequestGate of its prefetcher.
 _worker_state = threading.local()
+
+
+class RequestGate:
+    """Decides, under a lock, whether a prefetch request may still be sent.
+
+    Admission (enter) and shutdown (close) take the same lock, so every request is either
+    admitted before close() or refused: none can be admitted after close() has returned.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._closed = False
+
+    @property
+    def closed(self):
+        with self._lock:
+            return self._closed
+
+    def enter(self):
+        with self._lock:
+            if self._closed:
+                raise TapSalesforcePrefetchStopped(
+                    "Bulk prefetch is shutting down, request not sent")
+
+    def close(self):
+        with self._lock:
+            self._closed = True
 
 
 def shutdown_requested():
     """True on a prefetch worker thread once its prefetcher is closing. The request retry
     logic uses this to stop retrying instead of continuing after the tap has stopped."""
-    shutdown = getattr(_worker_state, 'shutdown', None)
-    return shutdown is not None and shutdown.is_set()
+    gate = getattr(_worker_state, 'gate', None)
+    return gate is not None and gate.closed
 
+
+class GatedAdapter(requests.adapters.HTTPAdapter):
+    """HTTP adapter that asks the request gate of a prefetch worker thread for admission at the
+    last moment, immediately before the request is handed to the connection. Checking earlier
+    (as _make_request does) leaves a window in which the thread can be paused, and the request
+    would then be sent after close(). Requests of other threads are not affected."""
+
+    def send(self, request, **kwargs): # pylint: disable=arguments-differ
+        gate = getattr(_worker_state, 'gate', None)
+        if gate is not None:
+            gate.enter()
+        return super().send(request, **kwargs)
 
 class BulkPrefetcher: # pylint: disable=too-many-instance-attributes
     """Submits Bulk jobs for upcoming streams and waits for them to be built by Salesforce
@@ -35,8 +76,9 @@ class BulkPrefetcher: # pylint: disable=too-many-instance-attributes
     between polls) cost no thread, and records are still read and written in catalog order
     by the main thread only.
 
-    close() sets a shutdown signal: no further call is started, the retries of a request in
-    flight stop, and close() waits a bounded time for those requests to end. A daemon thread
+    close() closes the request gate: no further call is started, no request is sent after it
+    (see GatedAdapter), the retries of a request in flight stop, and close() waits a bounded time
+    for those requests to end. A daemon thread
     that is still blocked after that is not joined at interpreter exit, so it cannot keep the
     process alive.
     """
@@ -46,7 +88,7 @@ class BulkPrefetcher: # pylint: disable=too-many-instance-attributes
         self._futures = {}
         self._submitted_at = {}
         self._workers = set()
-        self._shutdown = threading.Event()
+        self._gate = RequestGate()
         self._loop = None
         self._stop = None
         self._closed = False
@@ -59,7 +101,7 @@ class BulkPrefetcher: # pylint: disable=too-many-instance-attributes
     def _run_blocking(self, func, *args):
         """Run a blocking call on its own daemon thread and return an awaitable for its result.
         Once the awaiting task is cancelled a late result is dropped."""
-        if self._shutdown.is_set():
+        if self._gate.closed:
             raise asyncio.CancelledError()
         loop = asyncio.get_running_loop()
         future = loop.create_future()
@@ -72,7 +114,7 @@ class BulkPrefetcher: # pylint: disable=too-many-instance-attributes
                     future.set_result(outcome)
 
         def worker():
-            _worker_state.shutdown = self._shutdown
+            _worker_state.gate = self._gate
             outcome, error = None, None
             try:
                 outcome = func(*args)
@@ -87,6 +129,7 @@ class BulkPrefetcher: # pylint: disable=too-many-instance-attributes
         self._workers.add(thread)
         thread.start()
         return future
+
     async def _serve(self):
         self._loop = asyncio.get_running_loop()
         self._stop = asyncio.Event()
@@ -158,7 +201,7 @@ class BulkPrefetcher: # pylint: disable=too-many-instance-attributes
         if self._futures:
             LOGGER.warning("Stopping with Bulk jobs prefetched but not used for: %s",
                            ", ".join(self._futures))
-        self._shutdown.set()
+        self._gate.close()
         self._loop.call_soon_threadsafe(self._stop.set)
 
         deadline = time.monotonic() + SHUTDOWN_TIMEOUT

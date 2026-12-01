@@ -155,13 +155,19 @@ class Bulk():
     def submit_query_job(self, catalog_entry, start_date):
         """Create a job, add the stream's query as its batch and close the job.
         Returns (job_id, batch_id)."""
+        stream = catalog_entry['stream']
         job_id = self._create_job(catalog_entry)
         try:
             batch_id = self._add_batch(catalog_entry, job_id, start_date)
+        except TapSalesforcePrefetchStopped:
+            LOGGER.warning("%s: the tap is stopping, Bulk job %s was created but no batch was "
+                           "added; the job is left open", stream, job_id)
+            raise
+        try:
             self._close_job(job_id)
         except TapSalesforcePrefetchStopped:
-            LOGGER.warning("%s: the tap is stopping, Bulk job %s was created but is left open "
-                           "without a batch", catalog_entry['stream'], job_id)
+            LOGGER.warning("%s: the tap is stopping, batch %s was added to Bulk job %s but the "
+                           "job was not closed", stream, batch_id, job_id)
             raise
         return job_id, batch_id
 

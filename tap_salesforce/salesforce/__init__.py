@@ -13,7 +13,8 @@ import singer.utils as singer_utils
 from singer import metadata, metrics
 
 from tap_salesforce.salesforce.bulk import Bulk
-from tap_salesforce.salesforce.bulk_prefetch import BulkPrefetcher, shutdown_requested
+from tap_salesforce.salesforce.bulk_prefetch import (
+    BulkPrefetcher, GatedAdapter, shutdown_requested)
 from tap_salesforce.salesforce.rest import Rest, API_VERSION
 from tap_salesforce.salesforce.exceptions import (
     TapSalesforceException,
@@ -240,6 +241,8 @@ class Salesforce():
         self.sf_client_id = sf_client_id
         self.sf_client_secret = sf_client_secret
         self.session = requests.Session()
+        for prefix in ('https://', 'http://'):
+            self.session.mount(prefix, GatedAdapter())
         self.access_token = None
         self.instance_url = self._normalize_instance_url(instance_url)
         # locked at init: True when instance_url was provided, False for refresh_token flow

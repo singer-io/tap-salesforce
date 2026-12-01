@@ -14,8 +14,10 @@ import singer.utils as singer_utils
 import backoff
 import backoff._sync
 import requests
+import requests.adapters
 
 from tap_salesforce import Salesforce, bulk_jobs_to_prefetch, do_sync
+from tap_salesforce.salesforce.bulk import Bulk
 from tap_salesforce.salesforce import bulk_prefetch
 from tap_salesforce.salesforce.exceptions import (
     TapSalesforceException, TapSalesforceQuotaExceededException, TapSalesforcePrefetchStopped)
@@ -352,16 +354,16 @@ class TestBulkPrefetch(unittest.TestCase):
         # pylint: disable=protected-access
         sf = Salesforce(default_start_date='2020-01-01T00:00:00Z', api_type='BULK')
         sf.session = mock.MagicMock()
-        shutdown = threading.Event()
+        gate = bulk_prefetch.RequestGate()
 
         def fail_while_closing(*_, **__):
-            shutdown.set()  # the prefetcher closes while this request is in flight
+            gate.close()  # the prefetcher closes while this request is in flight
             raise requests.exceptions.ConnectionError('down')
 
         sf.session.get.side_effect = fail_while_closing
 
         def request_on_worker_thread():
-            bulk_prefetch._worker_state.shutdown = shutdown
+            bulk_prefetch._worker_state.gate = gate
             with self.assertRaises(requests.exceptions.ConnectionError):
                 sf._make_request('GET', 'https://example.invalid/limits')
 
@@ -377,13 +379,13 @@ class TestBulkPrefetch(unittest.TestCase):
         sf = Salesforce(default_start_date='2020-01-01T00:00:00Z', api_type='BULK')
         sf.session = mock.MagicMock()
         sf.session.get.side_effect = requests.exceptions.ConnectionError('down')
-        shutdown = threading.Event()
+        gate = bulk_prefetch.RequestGate()
 
         def backoff_pause(_seconds):
-            shutdown.set()  # the prefetcher closes while the retry is waiting
+            gate.close()  # the prefetcher closes while the retry is waiting
 
         def request_on_worker_thread():
-            bulk_prefetch._worker_state.shutdown = shutdown
+            bulk_prefetch._worker_state.gate = gate
             with self.assertRaises(TapSalesforcePrefetchStopped):
                 sf._make_request('GET', 'https://example.invalid/limits')
 
@@ -425,3 +427,73 @@ class TestBulkPrefetch(unittest.TestCase):
                 worker.join(5)
 
         self.assertEqual(sf.session.post.call_count, 1)  # only the job creation
+
+
+    def test_a_request_paused_before_it_is_sent_is_not_sent_after_close(self):
+        """A worker can be paused between the shutdown check in _make_request and the moment the
+        request is handed to the connection (here: while the request is prepared). If close()
+        returns meanwhile, the request must not be sent when the worker resumes."""
+        # pylint: disable=protected-access
+        sf = Salesforce(default_start_date='2020-01-01T00:00:00Z', api_type='BULK')
+        gate = bulk_prefetch.RequestGate()
+        paused, resume = threading.Event(), threading.Event()
+        outcome = []
+
+        def pause_before_send(*args, **kwargs):
+            paused.set()
+            resume.wait(10)
+            return {}
+
+        def request_on_worker_thread():
+            bulk_prefetch._worker_state.gate = gate
+            try:
+                sf._make_request('GET', 'https://example.invalid/limits')
+                outcome.append('sent')
+            except TapSalesforcePrefetchStopped:
+                outcome.append('refused')
+
+        with mock.patch.object(requests.adapters.HTTPAdapter, 'send') as connection_send, \
+                mock.patch.object(requests.Session, 'merge_environment_settings',
+                                  side_effect=pause_before_send):
+            worker = threading.Thread(target=request_on_worker_thread)
+            worker.start()
+            self.assertTrue(paused.wait(5))  # past the check in _make_request, before the send
+            gate.close()  # what close() does; it then returns
+            resume.set()
+            worker.join(10)
+
+        self.assertEqual(outcome, ['refused'])
+        connection_send.assert_not_called()
+
+    def test_the_gate_only_affects_prefetch_threads(self):
+        sf = Salesforce(default_start_date='2020-01-01T00:00:00Z', api_type='BULK')
+        response = requests.Response()
+        response.status_code = 200
+        with mock.patch.object(requests.adapters.HTTPAdapter, 'send',
+                               return_value=response) as send:
+            sf._make_request('GET', 'https://example.invalid/limits')  # pylint: disable=protected-access
+        send.assert_called_once()
+
+    def test_warning_names_the_stage_where_a_job_was_left(self):
+        # pylint: disable=protected-access
+        sf = Salesforce(default_start_date='2020-01-01T00:00:00Z', api_type='BULK')
+        client = Bulk(sf)
+        stopped = TapSalesforcePrefetchStopped('stopping')
+        entry = make_entry('S0')
+
+        with mock.patch.object(client, '_create_job', return_value='job1'), \
+                mock.patch.object(client, '_add_batch', side_effect=stopped):
+            with self.assertLogs(level='WARNING') as logs, \
+                    self.assertRaises(TapSalesforcePrefetchStopped):
+                client.submit_query_job(entry, '2020-01-01T00:00:00Z')
+        self.assertIn('no batch was added', logs.output[0])
+
+        with mock.patch.object(client, '_create_job', return_value='job1'), \
+                mock.patch.object(client, '_add_batch', return_value='batch1'), \
+                mock.patch.object(client, '_close_job', side_effect=stopped):
+            with self.assertLogs(level='WARNING') as logs, \
+                    self.assertRaises(TapSalesforcePrefetchStopped):
+                client.submit_query_job(entry, '2020-01-01T00:00:00Z')
+        self.assertIn('batch batch1 was added', logs.output[0])
+        self.assertIn('was not closed', logs.output[0])
+        self.assertNotIn('no batch', logs.output[0])
