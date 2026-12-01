@@ -271,10 +271,14 @@ class Salesforce():
     def _parse_bulk_prefetch_streams(value):
         if value is None or value == '':
             return DEFAULT_BULK_PREFETCH_STREAMS
-        try:
+        streams_ahead = None
+        if isinstance(value, float) and value.is_integer():
             streams_ahead = int(value)
-        except (TypeError, ValueError, OverflowError):
-            streams_ahead = None
+        elif isinstance(value, (int, str)) and not isinstance(value, bool):
+            try:
+                streams_ahead = int(value)
+            except ValueError:
+                pass
         if streams_ahead is None or not 0 <= streams_ahead <= MAX_BULK_PREFETCH_STREAMS:
             raise TapSalesforceException(
                 "bulk_prefetch_streams must be an integer between 0 and {}, was: {}".format(
@@ -294,6 +298,10 @@ class Salesforce():
 
     def take_prefetched_bulk_job(self, stream):
         return self.bulk_prefetcher.take(stream) if self.bulk_prefetcher else None
+
+    def prefetched_submission_time(self, stream):
+        """Time taken before the prefetched Bulk job of the stream was submitted, or None."""
+        return self.bulk_prefetcher.submitted_at(stream) if self.bulk_prefetcher else None
 
     def close(self):
         if self.bulk_prefetcher:

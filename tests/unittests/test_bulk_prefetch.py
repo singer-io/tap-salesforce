@@ -1,12 +1,19 @@
 import contextlib
 import io
 import json
+import os
+import subprocess
+import sys
+import textwrap
 import threading
 import time
 import unittest
 from unittest import mock
 
+import singer.utils as singer_utils
+
 from tap_salesforce import Salesforce, bulk_jobs_to_prefetch, do_sync
+from tap_salesforce.salesforce import bulk_prefetch
 from tap_salesforce.salesforce.exceptions import (
     TapSalesforceException, TapSalesforceQuotaExceededException)
 
@@ -14,24 +21,31 @@ BUILD_SECONDS = 0.3
 READ_SECONDS = 0.3
 
 
-def make_entry(name, selected=True):
+def make_entry(name, selected=True, replication_key=None):
+    properties = {'Id': {'type': 'string'}}
+    top_level = {'selected': selected, 'table-key-properties': ['Id']}
+    if replication_key:
+        properties[replication_key] = {'type': ['null', 'string'], 'format': 'date-time'}
+        top_level['replication-key'] = replication_key
     return {
         'stream': name,
         'tap_stream_id': name,
-        'schema': {'type': 'object', 'properties': {'Id': {'type': 'string'}}},
-        'metadata': [{'breadcrumb': (), 'metadata': {'selected': selected,
-                                                     'table-key-properties': ['Id']}}],
+        'schema': {'type': 'object', 'properties': properties},
+        'metadata': [{'breadcrumb': (), 'metadata': top_level}],
     }
 
 
 class FakeBulkServer:
     """Stands in for the Bulk API: a batch is built BUILD_SECONDS after its job is created.
-    `events` records the order of job creation and of the reads of each stream."""
+    `events` records the order of job creation and of the reads of each stream. With
+    `empty=True` every result is empty."""
 
-    def __init__(self):
+    def __init__(self, empty=False):
         self.lock = threading.Lock()
+        self.empty = empty
         self.created = []
         self.created_at = {}
+        self.created_wall_time = {}
         self.closed = []
         self.events = []
 
@@ -41,6 +55,7 @@ class FakeBulkServer:
             self.events.append(('create', catalog_entry['stream']))
             job_id = 'job-' + catalog_entry['stream']
             self.created_at[job_id] = time.monotonic()
+            self.created_wall_time[catalog_entry['stream']] = singer_utils.now()
         return job_id
 
     def add_batch(self, catalog_entry, job_id, start_date, **_):
@@ -56,7 +71,7 @@ class FakeBulkServer:
     def get_batch_results(self, job_id, batch_id, catalog_entry):
         self.events.append(('read_start', catalog_entry['stream']))
         time.sleep(READ_SECONDS)
-        for i in range(3):
+        for i in range(0 if self.empty else 3):
             yield {'Id': '{}-{}'.format(catalog_entry['stream'], i)}
         self.events.append(('read_end', catalog_entry['stream']))
 
@@ -90,6 +105,11 @@ def run_sync(streams, server, create_job=None, **sf_kwargs):
         message.pop('version', None)
         message.pop('time_extracted', None)
     return messages
+
+
+def final_bookmarks(messages):
+    return [m['value']['bookmarks'] for m in messages
+            if m['type'] == 'STATE' and 'bookmarks' in m['value']][-1]
 
 
 def records_of(messages):
@@ -219,8 +239,84 @@ class TestBulkPrefetch(unittest.TestCase):
         self.assertIsNone(sf.bulk_prefetcher)
 
     def test_setting_validation(self):
-        for value, expected in [(None, 3), ('', 3), (0, 0), ('3', 3), (10, 10)]:
+        # pylint: disable=protected-access
+        for value, expected in [(None, 3), ('', 3), (0, 0), ('3', 3), (10, 10), (4.0, 4)]:
             self.assertEqual(Salesforce._parse_bulk_prefetch_streams(value), expected)
-        for value in (-1, 11, 'many', 1.5e100, float('inf')):
-            with self.assertRaises(TapSalesforceException):
-                Salesforce._parse_bulk_prefetch_streams(value)  # pylint: disable=protected-access
+        for value in (-1, 11, 'many', 1.5e100, float('inf'), float('nan'),
+                      -0.5, 10.9, 3.5, '3.5', True, [3]):
+            with self.assertRaises(TapSalesforceException, msg=repr(value)):
+                Salesforce._parse_bulk_prefetch_streams(value)
+
+    def test_empty_prefetched_result_does_not_move_bookmark_past_the_submission(self):
+        """A prefetched export is a snapshot of the moment its job was submitted. A record that
+        changes while an earlier stream is being read is not in it, so the bookmark of an empty
+        result must not be the (later) time the stream is consumed."""
+        streams = [make_entry('S0', replication_key='SystemModstamp'),
+                   make_entry('S1', replication_key='SystemModstamp')]
+        server = FakeBulkServer(empty=True)
+        messages = run_sync(streams, server, bulk_prefetch_streams=1)
+        bookmarks = final_bookmarks(messages)
+
+        for stream in ('S0', 'S1'):
+            bookmark = singer_utils.strptime_with_tz(bookmarks[stream]['SystemModstamp'])
+            self.assertLessEqual(bookmark, server.created_wall_time[stream], msg=stream)
+        # S1 was consumed READ_SECONDS or more after it was submitted
+        self.assertGreaterEqual(
+            server.events.index(('read_start', 'S1')), server.events.index(('create', 'S1')) + 1)
+
+    def test_bookmark_without_prefetch_is_unchanged(self):
+        server = FakeBulkServer(empty=True)
+        before = singer_utils.now()
+        messages = run_sync([make_entry('S0', replication_key='SystemModstamp')], server,
+                            bulk_prefetch_streams=0)
+        bookmarks = final_bookmarks(messages)
+        bookmark = singer_utils.strptime_with_tz(bookmarks['S0']['SystemModstamp'])
+        self.assertGreaterEqual(bookmark, before)
+        self.assertLessEqual(bookmark, server.created_wall_time['S0'])
+
+    def test_prefetch_gives_up_after_the_wait_limit(self):
+        server = FakeBulkServer()
+        sf = Salesforce(default_start_date='2020-01-01T00:00:00Z', api_type='BULK',
+                        bulk_prefetch_streams=1)
+        with contextlib.ExitStack() as stack:
+            for patch in bulk_patches(server):
+                stack.enter_context(patch)
+            stack.enter_context(mock.patch(
+                'tap_salesforce.salesforce.Bulk._get_batch', return_value={'state': 'InProgress'}))
+            stack.enter_context(mock.patch.object(bulk_prefetch, 'MAX_PREFETCH_WAIT_SECONDS', 0.2))
+            try:
+                sf.prefetch_bulk_jobs(self.streams[:1], {})
+                self.assertIsNone(sf.take_prefetched_bulk_job('S0'))
+                self.assertIsNone(sf.prefetched_submission_time('S0'))
+            finally:
+                sf.close()
+
+    def test_close_does_not_keep_the_process_alive_for_requests_in_flight(self):
+        """A request that is still in flight when the tap stops must not hold the process: the
+        interpreter does not wait for the prefetch workers."""
+        in_flight_seconds = 10
+        script = textwrap.dedent('''
+            import time
+            from tap_salesforce.salesforce.bulk_prefetch import BulkPrefetcher
+
+            class SlowBulk:
+                def check_bulk_quota_usage(self):
+                    time.sleep({seconds})
+
+            prefetcher = BulkPrefetcher(SlowBulk())
+            prefetcher.prefetch({{'stream': 'S0'}}, '2020-01-01T00:00:00Z')
+            time.sleep(0.5)  # let the worker start its request
+            started = time.monotonic()
+            prefetcher.close()
+            print('close_seconds=%.2f' % (time.monotonic() - started), flush=True)
+        ''').format(seconds=in_flight_seconds)
+        root = os.path.join(os.path.dirname(__file__), '..', '..')
+        started = time.monotonic()
+        result = subprocess.run([sys.executable, '-W', 'ignore', '-c', script], cwd=root,
+                                capture_output=True, text=True, timeout=in_flight_seconds * 3,
+                                check=True)
+        elapsed = time.monotonic() - started
+
+        close_seconds = float(result.stdout.split('close_seconds=')[1].split()[0])
+        self.assertLess(close_seconds, bulk_prefetch.SHUTDOWN_TIMEOUT)
+        self.assertLess(elapsed, in_flight_seconds - 2, msg='process waited for the in-flight request')
