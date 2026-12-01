@@ -11,6 +11,7 @@ import unittest
 from unittest import mock
 
 import singer.utils as singer_utils
+import requests
 
 from tap_salesforce import Salesforce, bulk_jobs_to_prefetch, do_sync
 from tap_salesforce.salesforce import bulk_prefetch
@@ -292,9 +293,9 @@ class TestBulkPrefetch(unittest.TestCase):
                 sf.close()
 
     def test_close_does_not_keep_the_process_alive_for_requests_in_flight(self):
-        """A request that is still in flight when the tap stops must not hold the process: the
-        interpreter does not wait for the prefetch workers."""
-        in_flight_seconds = 10
+        """A request that is still in flight when the tap stops must not hold the process: close()
+        waits a bounded time for it and the interpreter does not wait for the prefetch workers."""
+        in_flight_seconds = 20
         script = textwrap.dedent('''
             import time
             from tap_salesforce.salesforce.bulk_prefetch import BulkPrefetcher
@@ -318,5 +319,49 @@ class TestBulkPrefetch(unittest.TestCase):
         elapsed = time.monotonic() - started
 
         close_seconds = float(result.stdout.split('close_seconds=')[1].split()[0])
-        self.assertLess(close_seconds, bulk_prefetch.SHUTDOWN_TIMEOUT)
-        self.assertLess(elapsed, in_flight_seconds - 2, msg='process waited for the in-flight request')
+        self.assertLess(close_seconds, bulk_prefetch.SHUTDOWN_TIMEOUT + 2)
+        self.assertLess(elapsed, in_flight_seconds - 5, msg='process waited for the in-flight request')
+
+    def test_close_waits_for_requests_that_end_soon_and_starts_no_new_ones(self):
+        calls = []
+
+        class Bulk:
+            def check_bulk_quota_usage(self):
+                calls.append('quota')
+                time.sleep(0.5)
+
+            def submit_query_job(self, *_):
+                calls.append('submit')
+                return 'job', 'batch'
+
+            def _get_batch(self, *_):
+                calls.append('poll')
+                return {'state': 'Completed'}
+
+        prefetcher = bulk_prefetch.BulkPrefetcher(Bulk())
+        prefetcher.prefetch(make_entry('S0'), '2020-01-01T00:00:00Z')
+        time.sleep(0.2)  # the quota request is in flight
+        prefetcher.close()
+
+        self.assertEqual(calls, ['quota'])
+        self.assertFalse(any(worker.is_alive() for worker in prefetcher._workers))
+
+    def test_requests_of_a_closing_prefetcher_are_not_retried(self):
+        # pylint: disable=protected-access
+        sf = Salesforce(default_start_date='2020-01-01T00:00:00Z', api_type='BULK')
+        sf.session = mock.MagicMock()
+        sf.session.get.side_effect = requests.exceptions.ConnectionError('down')
+        shutdown = threading.Event()
+
+        def request_on_worker_thread():
+            bulk_prefetch._worker_state.shutdown = shutdown
+            with self.assertRaises(requests.exceptions.ConnectionError):
+                sf._make_request('GET', 'https://example.invalid/limits')
+
+        shutdown.set()
+        worker = threading.Thread(target=request_on_worker_thread)
+        worker.start()
+        worker.join(10)
+
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(sf.session.get.call_count, 1)

@@ -13,7 +13,7 @@ import singer.utils as singer_utils
 from singer import metadata, metrics
 
 from tap_salesforce.salesforce.bulk import Bulk
-from tap_salesforce.salesforce.bulk_prefetch import BulkPrefetcher
+from tap_salesforce.salesforce.bulk_prefetch import BulkPrefetcher, shutdown_requested
 from tap_salesforce.salesforce.rest import Rest, API_VERSION
 from tap_salesforce.salesforce.exceptions import (
     TapSalesforceException,
@@ -376,6 +376,7 @@ class Salesforce():
                           (requests.exceptions.ConnectionError, requests.exceptions.Timeout, Client406Error),
                           max_tries=6,
                           factor=2,
+                          giveup=lambda _exception: shutdown_requested(),
                           on_backoff=log_backoff_attempt)
     def _make_request(self, http_method, url, headers=None, body=None, stream=False, params=None):
         request_timeout = 5 * 60 # 5 minute request timeout

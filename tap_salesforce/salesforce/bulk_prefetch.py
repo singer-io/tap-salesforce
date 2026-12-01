@@ -9,42 +9,21 @@ from tap_salesforce.salesforce import bulk
 from tap_salesforce.salesforce.exceptions import TapSalesforceException
 
 LOGGER = singer.get_logger()
-SHUTDOWN_TIMEOUT = 10
+# How long close() waits for the event loop and for requests still in flight.
+SHUTDOWN_TIMEOUT = 5
 # Upper bound for one prefetched export. When it is exceeded the prefetch is given up (and
 # logged) and the stream submits its own job, so a stuck job cannot hold the loop forever.
 MAX_PREFETCH_WAIT_SECONDS = 6 * 60 * 60
 
+# Set on a prefetch worker thread: the Event of its prefetcher, which close() sets.
+_worker_state = threading.local()
 
-def _run_blocking(func, *args):
-    """Run a blocking call on its own daemon thread and return an awaitable for its result.
 
-    A daemon thread, unlike a thread pool worker, is not joined when the interpreter exits, so
-    a request that is still in flight when the tap stops cannot keep the process alive. Once the
-    awaiting task is cancelled no new call is started and a late result is dropped.
-    """
-    loop = asyncio.get_running_loop()
-    future = loop.create_future()
-
-    def deliver(outcome, error):
-        if not future.done():
-            if error is not None:
-                future.set_exception(error)
-            else:
-                future.set_result(outcome)
-
-    def worker():
-        outcome, error = None, None
-        try:
-            outcome = func(*args)
-        except BaseException as ex: # pylint: disable=broad-except
-            error = ex
-        try:
-            loop.call_soon_threadsafe(deliver, outcome, error)
-        except RuntimeError:
-            pass # the loop is already closed, nobody is waiting for the result
-
-    threading.Thread(target=worker, name="bulk-prefetch-http", daemon=True).start()
-    return future
+def shutdown_requested():
+    """True on a prefetch worker thread once its prefetcher is closing. The request retry
+    logic uses this to stop retrying instead of continuing after the tap has stopped."""
+    shutdown = getattr(_worker_state, 'shutdown', None)
+    return shutdown is not None and shutdown.is_set()
 
 
 class BulkPrefetcher: # pylint: disable=too-many-instance-attributes
@@ -55,12 +34,19 @@ class BulkPrefetcher: # pylint: disable=too-many-instance-attributes
     HTTP calls of the tap run on short-lived daemon threads, so the many waits (asyncio.sleep
     between polls) cost no thread, and records are still read and written in catalog order
     by the main thread only.
+
+    close() sets a shutdown signal: no further call is started, the retries of a request in
+    flight stop, and close() waits a bounded time for those requests to end. A daemon thread
+    that is still blocked after that is not joined at interpreter exit, so it cannot keep the
+    process alive.
     """
 
     def __init__(self, bulk_client):
         self.bulk = bulk_client
         self._futures = {}
         self._submitted_at = {}
+        self._workers = set()
+        self._shutdown = threading.Event()
         self._loop = None
         self._stop = None
         self._closed = False
@@ -70,6 +56,37 @@ class BulkPrefetcher: # pylint: disable=too-many-instance-attributes
         self._thread.start()
         self._started.wait()
 
+    def _run_blocking(self, func, *args):
+        """Run a blocking call on its own daemon thread and return an awaitable for its result.
+        Once the awaiting task is cancelled a late result is dropped."""
+        if self._shutdown.is_set():
+            raise asyncio.CancelledError()
+        loop = asyncio.get_running_loop()
+        future = loop.create_future()
+
+        def deliver(outcome, error):
+            if not future.done():
+                if error is not None:
+                    future.set_exception(error)
+                else:
+                    future.set_result(outcome)
+
+        def worker():
+            _worker_state.shutdown = self._shutdown
+            outcome, error = None, None
+            try:
+                outcome = func(*args)
+            except BaseException as ex: # pylint: disable=broad-except
+                error = ex
+            try:
+                loop.call_soon_threadsafe(deliver, outcome, error)
+            except RuntimeError:
+                pass # the loop is already closed, nobody is waiting for the result
+
+        thread = threading.Thread(target=worker, name="bulk-prefetch-http", daemon=True)
+        self._workers.add(thread)
+        thread.start()
+        return future
     async def _serve(self):
         self._loop = asyncio.get_running_loop()
         self._stop = asyncio.Event()
@@ -113,31 +130,42 @@ class BulkPrefetcher: # pylint: disable=too-many-instance-attributes
     async def _submit_and_poll(self, catalog_entry, start_date):
         stream = catalog_entry['stream']
         self._submitted_at[stream] = singer_utils.now()
-        await _run_blocking(self.bulk.check_bulk_quota_usage)
-        job_id, batch_id = await _run_blocking(
+        await self._run_blocking(self.bulk.check_bulk_quota_usage)
+        job_id, batch_id = await self._run_blocking(
             self.bulk.submit_query_job, catalog_entry, start_date)
 
         deadline = time.monotonic() + MAX_PREFETCH_WAIT_SECONDS
-        batch_status = await _run_blocking(self.bulk._get_batch, job_id, batch_id)
+        batch_status = await self._run_blocking(self.bulk._get_batch, job_id, batch_id)
         while batch_status['state'] not in bulk.BATCH_FINAL_STATES:
             if time.monotonic() > deadline:
                 raise TapSalesforceException(
                     "Bulk job {} was not built within {} seconds".format(
                         job_id, MAX_PREFETCH_WAIT_SECONDS))
             await asyncio.sleep(bulk.BATCH_STATUS_POLLING_SLEEP)
-            batch_status = await _run_blocking(self.bulk._get_batch, job_id, batch_id)
+            batch_status = await self._run_blocking(self.bulk._get_batch, job_id, batch_id)
         return job_id, batch_id, batch_status
 
     def close(self):
-        """Stop the event loop and cancel the polling of jobs that were never taken. Safe to
-        call more than once. Requests already in flight are not waited for (they end on their
-        own and their result is dropped), and Salesforce still builds the submitted jobs, they
-        are just not read."""
+        """Stop the prefetcher. Safe to call more than once.
+
+        Sets the shutdown signal (no further request is started and the retries of a request in
+        flight stop), cancels the polling of jobs that were never taken, then waits up to
+        SHUTDOWN_TIMEOUT for the event loop and the requests still in flight. Salesforce still
+        builds the jobs that were submitted, they are just not read."""
         if self._closed:
             return
         self._closed = True
         if self._futures:
             LOGGER.warning("Stopping with Bulk jobs prefetched but not used for: %s",
                            ", ".join(self._futures))
+        self._shutdown.set()
         self._loop.call_soon_threadsafe(self._stop.set)
+
+        deadline = time.monotonic() + SHUTDOWN_TIMEOUT
         self._thread.join(SHUTDOWN_TIMEOUT)
+        for worker in list(self._workers):
+            worker.join(max(0, deadline - time.monotonic()))
+        in_flight = [worker for worker in self._workers if worker.is_alive()]
+        if in_flight:
+            LOGGER.warning("%d prefetch request(s) still in flight after %s seconds, "
+                           "abandoning them", len(in_flight), SHUTDOWN_TIMEOUT)
