@@ -4,7 +4,7 @@
   - Add the `bulk_prefetch_streams` setting (SAC-32732), default `3` (integer 0-10, `0` turns it off). An asyncio event loop submits the Bulk jobs of the next streams and polls them while the current stream is read, so the wait for Salesforce to build each export overlaps with reading. Streams are still read and written one at a time in catalog order, with the same records, state and number of Bulk jobs. [#230](https://github.com/singer-io/tap-salesforce/pull/230)
   - Guard the shared REST request counter with a lock, since the prefetch thread now makes requests too.
   - Fall back to a 32-bit CSV field size limit on Windows, where `sys.maxsize` overflows.
-  - Discovery integration test: skip `AssociatedLocationHistory`, `ExtlClntAppSamplePlcyCnfg` and `ExtlClntAppSampleSettings`, which the test org no longer returns.
+  - Integration tests: skip `AssociatedLocationHistory`, `ExtlClntAppSamplePlcyCnfg` and `ExtlClntAppSampleSettings` (discovery and bookmark tests), which the test org no longer returns.
 
 ## 2.11.0
   - Add OAuth2 client credentials authentication while retaining the authorization-code refresh-token flow for backward compatibility. [#220](https://github.com/singer-io/tap-salesforce/pull/220)
