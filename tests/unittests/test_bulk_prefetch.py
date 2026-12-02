@@ -94,7 +94,7 @@ def bulk_patches(server, create_job=None):
     ]
 
 
-def run_sync(streams, server, create_job=None, **sf_kwargs):
+def run_sync(streams, server, create_job=None, state=None, **sf_kwargs):
     sf = Salesforce(default_start_date='2020-01-01T00:00:00Z', api_type='BULK', **sf_kwargs)
     out = io.StringIO()
     with contextlib.ExitStack() as stack:
@@ -102,7 +102,7 @@ def run_sync(streams, server, create_job=None, **sf_kwargs):
             stack.enter_context(patch)
         stack.enter_context(contextlib.redirect_stdout(out))
         try:
-            do_sync(sf, {'streams': streams}, {})
+            do_sync(sf, {'streams': streams}, state or {})
         finally:
             sf.close()
     messages = [json.loads(line) for line in out.getvalue().splitlines() if line.startswith('{')]
@@ -111,6 +111,33 @@ def run_sync(streams, server, create_job=None, **sf_kwargs):
         message.pop('version', None)
         message.pop('time_extracted', None)
     return messages
+
+
+class SnapshotServer(FakeBulkServer):
+    """A Bulk server whose result is a snapshot taken when the batch is added (the job is submitted),
+    like the export of a real job: a record that appears later is not in it. """
+
+    def __init__(self, data):
+        super().__init__()
+        self.data = data  # stream -> [{'Id': ..., 'SystemModstamp': ...}]
+        self.snapshots = {}
+        self.on_read = {}  # stream -> callable run when that stream starts to be read
+
+    def add_batch(self, catalog_entry, job_id, start_date, **_):
+        floor = singer_utils.strptime_with_tz(start_date)
+        self.snapshots[job_id] = [
+            dict(row) for row in self.data[catalog_entry['stream']]
+            if singer_utils.strptime_with_tz(row['SystemModstamp']) >= floor]
+        return 'batch-' + job_id
+
+    def get_batch_results(self, job_id, batch_id, catalog_entry):
+        stream = catalog_entry['stream']
+        self.events.append(('read_start', stream))
+        if stream in self.on_read:
+            self.on_read[stream]()
+        time.sleep(READ_SECONDS)
+        yield from self.snapshots[job_id]
+        self.events.append(('read_end', stream))
 
 
 def final_bookmarks(messages):
@@ -270,6 +297,37 @@ class TestBulkPrefetch(unittest.TestCase):
         # S1 was consumed READ_SECONDS or more after it was submitted
         self.assertGreaterEqual(
             server.events.index(('read_start', 'S1')), server.events.index(('create', 'S1')) + 1)
+
+    def test_record_changed_while_an_earlier_stream_is_read_is_found_by_the_next_sync(self):
+        """End to end: S1's export is empty (snapshot at submission), a record of S1 changes while
+        S0 is being read, and S1 is read afterwards. The next sync, started from the bookmark of
+        the first one, must emit that record."""
+        streams = [make_entry('S0', replication_key='SystemModstamp'),
+                   make_entry('S1', replication_key='SystemModstamp')]
+        late_record = {}
+
+        def run_two_syncs(**sync_kwargs):
+            server = SnapshotServer({'S0': [], 'S1': []})
+            late_record.clear()
+
+            def change_s1_while_s0_is_read():
+                late_record.update(Id='late', SystemModstamp=singer_utils.strftime(singer_utils.now()))
+                server.data['S1'].append(dict(late_record))
+
+            server.on_read['S0'] = change_s1_while_s0_is_read
+            first = run_sync(streams, server, bulk_prefetch_streams=1)
+            self.assertEqual(records_of(first), [])  # nothing was in the snapshots
+            second_server = SnapshotServer(server.data)
+            second = run_sync(streams, second_server, bulk_prefetch_streams=0,
+                              state={'bookmarks': final_bookmarks(first)})
+            return records_of(second)
+
+        self.assertEqual(run_two_syncs(), [('S1', 'late')])
+
+        # control: with the bookmark moved to the time S1 is read (what the cap prevents), the
+        # record is lost for good - this is the defect the cap fixes
+        with mock.patch.object(Salesforce, 'prefetched_submission_time', return_value=None):
+            self.assertEqual(run_two_syncs(), [])
 
     def test_bookmark_without_prefetch_is_unchanged(self):
         server = FakeBulkServer(empty=True)
