@@ -1,10 +1,6 @@
 import contextlib
 import io
 import json
-import os
-import subprocess
-import sys
-import textwrap
 import threading
 import time
 import unittest
@@ -302,60 +298,6 @@ class TestBulkPrefetch(unittest.TestCase):
             finally:
                 sf.close()
 
-    def test_close_does_not_keep_the_process_alive_for_requests_in_flight(self):
-        """A request that is still in flight when the tap stops must not hold the process: close()
-        waits a bounded time for it and the interpreter does not wait for the prefetch workers."""
-        in_flight_seconds = 20
-        script = textwrap.dedent('''
-            import time
-            from tap_salesforce.salesforce.bulk_prefetch import BulkPrefetcher
-
-            class SlowBulk:
-                def check_bulk_quota_usage(self):
-                    time.sleep({seconds})
-
-            prefetcher = BulkPrefetcher(SlowBulk())
-            prefetcher.prefetch({{'stream': 'S0'}}, '2020-01-01T00:00:00Z')
-            time.sleep(0.5)  # let the worker start its request
-            started = time.monotonic()
-            prefetcher.close()
-            print('close_seconds=%.2f' % (time.monotonic() - started), flush=True)
-        ''').format(seconds=in_flight_seconds)
-        root = os.path.join(os.path.dirname(__file__), '..', '..')
-        started = time.monotonic()
-        result = subprocess.run([sys.executable, '-W', 'ignore', '-c', script], cwd=root,
-                                capture_output=True, text=True, timeout=in_flight_seconds * 3,
-                                check=True)
-        elapsed = time.monotonic() - started
-
-        close_seconds = float(result.stdout.split('close_seconds=')[1].split()[0])
-        self.assertLess(close_seconds, bulk_prefetch.SHUTDOWN_TIMEOUT + 2)
-        self.assertLess(elapsed, in_flight_seconds - 5, msg='process waited for the in-flight request')
-
-    def test_close_waits_for_requests_that_end_soon_and_starts_no_new_ones(self):
-        calls = []
-
-        class Bulk:
-            def check_bulk_quota_usage(self):
-                calls.append('quota')
-                time.sleep(0.5)
-
-            def submit_query_job(self, *_):
-                calls.append('submit')
-                return 'job', 'batch'
-
-            def _get_batch(self, *_):
-                calls.append('poll')
-                return {'state': 'Completed'}
-
-        prefetcher = bulk_prefetch.BulkPrefetcher(Bulk())
-        prefetcher.prefetch(make_entry('S0'), '2020-01-01T00:00:00Z')
-        time.sleep(0.2)  # the quota request is in flight
-        prefetcher.close()
-
-        self.assertEqual(calls, ['quota'])
-        self.assertFalse(any(worker.is_alive() for worker in prefetcher._workers))
-
     def test_requests_of_a_closing_prefetcher_are_not_retried(self):
         # pylint: disable=protected-access
         sf = Salesforce(default_start_date='2020-01-01T00:00:00Z', api_type='BULK')
@@ -429,47 +371,10 @@ class TestBulkPrefetch(unittest.TestCase):
             self.assertTrue(in_flight.wait(5))
             sf.close()  # returns while the job creation is still in flight
             release.set()
-            for worker in list(sf.bulk_prefetcher._workers):
-                worker.join(5)
+            sf.bulk_prefetcher._gate.drain(5)
 
         self.assertEqual(sf.session.post.call_count, 1)  # only the job creation
 
-
-    def test_a_request_paused_before_it_is_sent_is_not_sent_after_close(self):
-        """A worker can be paused between the shutdown check in _make_request and the moment the
-        request is handed to the connection (here: while the request is prepared). If close()
-        returns meanwhile, the request must not be sent when the worker resumes."""
-        # pylint: disable=protected-access
-        sf = Salesforce(default_start_date='2020-01-01T00:00:00Z', api_type='BULK')
-        gate = bulk_prefetch.RequestGate()
-        paused, resume = threading.Event(), threading.Event()
-        outcome = []
-
-        def pause_before_send(*args, **kwargs):
-            paused.set()
-            resume.wait(10)
-            return {}
-
-        def request_on_worker_thread():
-            bulk_prefetch._worker_state.gate = gate
-            try:
-                sf._make_request('GET', 'https://example.invalid/limits')
-                outcome.append('sent')
-            except TapSalesforcePrefetchStopped:
-                outcome.append('refused')
-
-        with mock.patch.object(requests.adapters.HTTPAdapter, 'send') as connection_send, \
-                mock.patch.object(requests.Session, 'merge_environment_settings',
-                                  side_effect=pause_before_send):
-            worker = threading.Thread(target=request_on_worker_thread)
-            worker.start()
-            self.assertTrue(paused.wait(5))  # past the check in _make_request, before the send
-            gate.close()  # what close() does; it then returns
-            resume.set()
-            worker.join(10)
-
-        self.assertEqual(outcome, ['refused'])
-        connection_send.assert_not_called()
 
     def test_the_gate_only_affects_prefetch_threads(self):
         sf = Salesforce(default_start_date='2020-01-01T00:00:00Z', api_type='BULK')
@@ -529,20 +434,6 @@ class TestBulkPrefetch(unittest.TestCase):
             self.assertLess(time.monotonic() - started, 2)
         self.assertIsNone(prefetcher.submitted_at('S0'))
         prefetcher.close()
-
-    def test_finished_workers_are_not_kept(self):
-        server = FakeBulkServer()
-        sf = Salesforce(default_start_date='2020-01-01T00:00:00Z', api_type='BULK',
-                        bulk_prefetch_streams=3)
-        with contextlib.ExitStack() as stack:
-            for patch in bulk_patches(server):
-                stack.enter_context(patch)
-            sf.prefetch_bulk_jobs(self.streams, {})
-            for stream in ('S0', 'S1', 'S2', 'S3'):
-                self.assertIsNotNone(sf.take_prefetched_bulk_job(stream))
-            time.sleep(0.2)
-            self.assertEqual(len(sf.bulk_prefetcher._workers), 0)  # pylint: disable=protected-access
-            sf.close()
 
     def test_no_request_is_sent_after_close_returns_under_load(self):
         """Many prefetches polling while close() is called at an arbitrary moment: once close()

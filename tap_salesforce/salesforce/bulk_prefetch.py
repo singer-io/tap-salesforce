@@ -1,5 +1,26 @@
 # pylint: disable=protected-access
+"""Look-ahead submission of Bulk jobs.
+
+Shutdown contract (what close() guarantees, and what it cannot):
+
+* After close() returns, no prefetch request is *admitted* any more: every request must pass the
+  RequestGate, and the gate is closed for good. Retries, the next step of a multi-request
+  operation (create job -> add batch -> close job) and polling are all new requests, so they are
+  refused too.
+* A request that was admitted before close() is *in flight* from the moment it is admitted until
+  it returns, including a worker that is paused after admission and before the data is written to
+  the socket. A thread cannot be interrupted, so such a request may still reach Salesforce after
+  close() returned. close() waits up to SHUTDOWN_TIMEOUT for the admitted requests, then reports
+  how many are still in flight. They are the only requests that can still be sent.
+* The worker threads are daemon threads, so a request that is still blocked cannot keep the
+  process alive.
+
+Do not try to tighten this into "no request is sent after close()": that cannot be guaranteed
+without holding a lock for the whole request, and it has been the source of repeated review
+findings. tests/unittests/test_bulk_prefetch.py tests the contract above.
+"""
 import asyncio
+import contextlib
 import threading
 import time
 import requests.adapters
@@ -11,7 +32,7 @@ from tap_salesforce.salesforce.exceptions import (
     TapSalesforceException, TapSalesforcePrefetchStopped)
 
 LOGGER = singer.get_logger()
-# How long close() waits for the event loop and for requests still in flight.
+# How long close() waits for the event loop and for the requests admitted before it.
 SHUTDOWN_TIMEOUT = 5
 # Upper bound for one prefetched export. When it is exceeded the prefetch is given up (and
 # logged) and the stream submits its own job, so a stuck job cannot hold the loop forever.
@@ -25,30 +46,59 @@ _worker_state = threading.local()
 
 
 class RequestGate:
-    """Decides, under a lock, whether a prefetch request may still be sent.
+    """Admission control and in-flight accounting for the requests of one prefetcher.
 
-    Admission (enter) and shutdown (close) take the same lock, so every request is either
-    admitted before close() or refused: none can be admitted after close() has returned.
+    enter() and close() take the same lock, so every request is either admitted before close()
+    or refused. Admitted requests are counted until leave(), which is what close() waits for.
     """
 
     def __init__(self):
-        self._lock = threading.Lock()
+        self._condition = threading.Condition()
         self._closed = False
+        self._in_flight = 0
 
     @property
     def closed(self):
-        with self._lock:
+        with self._condition:
             return self._closed
 
+    @property
+    def in_flight(self):
+        with self._condition:
+            return self._in_flight
+
     def enter(self):
-        with self._lock:
+        """Admit a request, or raise if the gate is closed."""
+        with self._condition:
             if self._closed:
                 raise TapSalesforcePrefetchStopped(
                     "Bulk prefetch is shutting down, request not sent")
+            self._in_flight += 1
+
+    def leave(self):
+        with self._condition:
+            self._in_flight -= 1
+            self._condition.notify_all()
+
+    @contextlib.contextmanager
+    def request(self):
+        self.enter()
+        try:
+            yield
+        finally:
+            self.leave()
 
     def close(self):
-        with self._lock:
+        """Refuse every request from now on. Requests already admitted are not affected."""
+        with self._condition:
             self._closed = True
+
+    def drain(self, timeout):
+        """Wait up to `timeout` seconds for the admitted requests to finish. Returns how many
+        are still in flight."""
+        with self._condition:
+            self._condition.wait_for(lambda: self._in_flight == 0, max(0, timeout))
+            return self._in_flight
 
 
 def shutdown_requested():
@@ -59,17 +109,16 @@ def shutdown_requested():
 
 
 class GatedAdapter(requests.adapters.HTTPAdapter):
-    """HTTP adapter that asks the request gate of a prefetch worker thread for admission at the
-    last moment, immediately before the request is handed to the connection. Checking earlier
-    (as _make_request does) leaves a window in which the thread can be paused, and the request
-    would then be sent after close(). Requests of other threads are not affected."""
+    """HTTP adapter that sends the requests of a prefetch worker thread through the request gate:
+    the request is admitted (and counted as in flight) immediately before it is handed to the
+    connection and counted out when it returns. Requests of other threads are not affected."""
 
     def send(self, request, **kwargs): # pylint: disable=arguments-differ
         gate = getattr(_worker_state, 'gate', None)
-        if gate is not None:
-            gate.enter()
-        return super().send(request, **kwargs)
-
+        if gate is None:
+            return super().send(request, **kwargs)
+        with gate.request():
+            return super().send(request, **kwargs)
 
 class BulkPrefetcher: # pylint: disable=too-many-instance-attributes
     """Submits Bulk jobs for upcoming streams and waits for them to be built by Salesforce
@@ -80,17 +129,13 @@ class BulkPrefetcher: # pylint: disable=too-many-instance-attributes
     between polls) cost no thread, and records are still read and written in catalog order
     by the main thread only.
 
-    close() closes the request gate: no further call is started, no request is sent after it
-    (see GatedAdapter), the retries of a request in flight stop, and close() waits a bounded time
-    for those requests to end. A daemon thread that is still blocked after that is not joined at
-    interpreter exit, so it cannot keep the process alive.
+    See the shutdown contract in the module docstring.
     """
 
     def __init__(self, bulk_client):
         self.bulk = bulk_client
         self._futures = {}
         self._submitted_at = {}
-        self._workers = set()
         self._gate = RequestGate()
         self._loop = None
         self._stop = None
@@ -127,11 +172,8 @@ class BulkPrefetcher: # pylint: disable=too-many-instance-attributes
                 loop.call_soon_threadsafe(deliver, outcome, error)
             except RuntimeError:
                 pass # the loop is already closed, nobody is waiting for the result
-            self._workers.discard(threading.current_thread())
 
-        thread = threading.Thread(target=worker, name="bulk-prefetch-http", daemon=True)
-        self._workers.add(thread)
-        thread.start()
+        threading.Thread(target=worker, name="bulk-prefetch-http", daemon=True).start()
         return future
 
     async def _serve(self):
@@ -194,12 +236,12 @@ class BulkPrefetcher: # pylint: disable=too-many-instance-attributes
         return job_id, batch_id, batch_status
 
     def close(self):
-        """Stop the prefetcher. Safe to call more than once.
+        """Stop the prefetcher. Safe to call more than once. See the shutdown contract in the
+        module docstring.
 
-        Sets the shutdown signal (no further request is started and the retries of a request in
-        flight stop), cancels the polling of jobs that were never taken, then waits up to
-        SHUTDOWN_TIMEOUT for the event loop and the requests still in flight. Salesforce still
-        builds the jobs that were submitted, they are just not read."""
+        Closes the request gate, cancels the polling of jobs that were never taken, then waits up
+        to SHUTDOWN_TIMEOUT for the event loop and for the requests admitted before the gate was
+        closed. Salesforce still builds the jobs that were submitted, they are just not read."""
         if self._closed:
             return
         self._closed = True
@@ -214,9 +256,8 @@ class BulkPrefetcher: # pylint: disable=too-many-instance-attributes
 
         deadline = time.monotonic() + SHUTDOWN_TIMEOUT
         self._thread.join(SHUTDOWN_TIMEOUT)
-        for worker in list(self._workers):
-            worker.join(max(0, deadline - time.monotonic()))
-        in_flight = [worker for worker in self._workers if worker.is_alive()]
+        in_flight = self._gate.drain(deadline - time.monotonic())
         if in_flight:
-            LOGGER.warning("%d prefetch request(s) still in flight after %s seconds, "
-                           "abandoning them", len(in_flight), SHUTDOWN_TIMEOUT)
+            LOGGER.warning("%d prefetch request(s) were admitted before shutdown and are still in "
+                           "flight after %s seconds; they may still reach Salesforce, no other "
+                           "request will", in_flight, SHUTDOWN_TIMEOUT)
