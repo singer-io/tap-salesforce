@@ -118,6 +118,8 @@ class Bulk():
         prefetched = self.sf.take_prefetched_bulk_job(catalog_entry['stream'])
         if prefetched:
             job_id, batch_id, batch_status = prefetched
+            if batch_status is None: # the prefetch could not wait for the batch, do it here
+                batch_status = self._poll_on_batch_status(job_id, batch_id)
         else:
             job_id, batch_id = self.submit_query_job(catalog_entry, start_date)
             batch_status = self._poll_on_batch_status(job_id, batch_id)
@@ -154,23 +156,37 @@ class Bulk():
 
     def submit_query_job(self, catalog_entry, start_date):
         """Create a job, add the stream's query as its batch and close the job.
-        Returns (job_id, batch_id)."""
+        Returns (job_id, batch_id). If a step fails the job is not left open: it is closed
+        (best effort) before the error is raised."""
         stream = catalog_entry['stream']
         job_id = self._create_job(catalog_entry)
+        batch_id = None
         try:
             batch_id = self._add_batch(catalog_entry, job_id, start_date)
-        except TapSalesforcePrefetchStopped:
-            LOGGER.warning("%s: the tap is stopping, Bulk job %s was created but no batch was "
-                           "added; the job is left open", stream, job_id)
-            raise
-        try:
             self._close_job(job_id)
         except TapSalesforcePrefetchStopped:
-            LOGGER.warning("%s: the tap is stopping, batch %s was added to Bulk job %s but the "
-                           "job was not closed", stream, batch_id, job_id)
+            # The tap is stopping: the gate refuses the request that would close the job
+            if batch_id is None:
+                LOGGER.warning("%s: the tap is stopping, Bulk job %s was created but no batch was "
+                               "added; the job is left open", stream, job_id)
+            else:
+                LOGGER.warning("%s: the tap is stopping, batch %s was added to Bulk job %s but the "
+                               "job was not closed", stream, batch_id, job_id)
+            raise
+        except Exception: # pylint: disable=broad-except
+            self._close_abandoned_job(stream, job_id, batch_id)
             raise
         return job_id, batch_id
 
+    def _close_abandoned_job(self, stream, job_id, batch_id):
+        """Best effort: close a job whose submission failed so it is not left open on Salesforce.
+        The original error is raised by the caller, so a failure here is only logged."""
+        LOGGER.warning("%s: submitting Bulk job %s failed%s, closing the job", stream, job_id,
+                       "" if batch_id is None else " after batch {} was added".format(batch_id))
+        try:
+            self._close_job(job_id)
+        except Exception as ex: # pylint: disable=broad-except
+            LOGGER.warning("%s: could not close Bulk job %s: %s", stream, job_id, ex)
     def _bulk_query_with_pk_chunking(self, catalog_entry, start_date):
         LOGGER.info("Retrying Bulk Query with PK Chunking")
 

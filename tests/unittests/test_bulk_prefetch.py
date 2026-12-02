@@ -329,6 +329,72 @@ class TestBulkPrefetch(unittest.TestCase):
         with mock.patch.object(Salesforce, 'prefetched_submission_time', return_value=None):
             self.assertEqual(run_two_syncs(), [])
 
+    def test_prefetch_that_fails_while_waiting_reuses_its_job(self):
+        """A failure after the job was submitted must not leave that job abandoned and create a
+        second one: the stream polls the job that exists."""
+        server = FakeBulkServer()
+        calls = []
+
+        def get_batch_failing_once(job_id, batch_id):
+            calls.append(job_id)
+            if len(calls) == 1:
+                raise RuntimeError('poll failed')
+            return server.get_batch(job_id, batch_id)
+
+        patches = bulk_patches(server)
+        patches[4] = mock.patch('tap_salesforce.salesforce.Bulk._get_batch',
+                                side_effect=get_batch_failing_once)
+        sf = Salesforce(default_start_date='2020-01-01T00:00:00Z', api_type='BULK',
+                        bulk_prefetch_streams=1)
+        out = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            stack.enter_context(contextlib.redirect_stdout(out))
+            # singer re-configures the root logger while records are counted, so assertLogs cannot
+            # be used around a whole sync
+            with mock.patch.object(bulk_prefetch.LOGGER, 'warning') as warning:
+                try:
+                    do_sync(sf, {'streams': self.streams[:1]}, {})
+                finally:
+                    sf.close()
+
+        self.assertEqual(server.created, ['S0'])  # one job, no resubmission
+        self.assertEqual(out.getvalue().count('"type": "RECORD"'), 3)
+        self.assertTrue(any('polling it directly' in call.args[0] for call in warning.call_args_list))
+
+    def test_job_is_closed_when_submitting_it_fails(self):
+        # pylint: disable=protected-access
+        client = Bulk(Salesforce(default_start_date='2020-01-01T00:00:00Z', api_type='BULK'))
+        entry = make_entry('S0')
+
+        with mock.patch.object(client, '_create_job', return_value='job1'), \
+                mock.patch.object(client, '_add_batch', side_effect=RuntimeError('no batch')), \
+                mock.patch.object(client, '_close_job') as close_job:
+            with self.assertRaisesRegex(RuntimeError, 'no batch'):
+                client.submit_query_job(entry, '2020-01-01T00:00:00Z')
+        close_job.assert_called_once_with('job1')
+
+        # a failing cleanup is only logged: the original error is the one raised
+        with mock.patch.object(client, '_create_job', return_value='job2'), \
+                mock.patch.object(client, '_add_batch', side_effect=RuntimeError('no batch')), \
+                mock.patch.object(client, '_close_job', side_effect=ValueError('close failed')):
+            with self.assertLogs(level='WARNING') as logs, \
+                    self.assertRaisesRegex(RuntimeError, 'no batch'):
+                client.submit_query_job(entry, '2020-01-01T00:00:00Z')
+        self.assertTrue(any('could not close Bulk job job2' in line for line in logs.output))
+
+    def test_job_with_a_batch_is_closed_again_when_closing_it_failed(self):
+        # pylint: disable=protected-access
+        client = Bulk(Salesforce(default_start_date='2020-01-01T00:00:00Z', api_type='BULK'))
+        with mock.patch.object(client, '_create_job', return_value='job1'), \
+                mock.patch.object(client, '_add_batch', return_value='batch1'), \
+                mock.patch.object(client, '_close_job',
+                                  side_effect=[RuntimeError('first close failed'), None]) as close_job:
+            with self.assertRaisesRegex(RuntimeError, 'first close failed'):
+                client.submit_query_job(make_entry('S0'), '2020-01-01T00:00:00Z')
+        self.assertEqual(close_job.call_count, 2)
+
     def test_bookmark_without_prefetch_is_unchanged(self):
         server = FakeBulkServer(empty=True)
         before = singer_utils.now()
@@ -351,8 +417,10 @@ class TestBulkPrefetch(unittest.TestCase):
             stack.enter_context(mock.patch.object(bulk_prefetch, 'MAX_PREFETCH_WAIT_SECONDS', 0.2))
             try:
                 sf.prefetch_bulk_jobs(self.streams[:1], {})
-                self.assertIsNone(sf.take_prefetched_bulk_job('S0'))
-                self.assertIsNone(sf.prefetched_submission_time('S0'))
+                # the job exists, so it is handed over to be polled instead of being resubmitted
+                self.assertEqual(sf.take_prefetched_bulk_job('S0'), ('job-S0', 'batch-job-S0', None))
+                self.assertIsNotNone(sf.prefetched_submission_time('S0'))  # same snapshot
+                self.assertEqual(server.created, ['S0'])
             finally:
                 sf.close()
 

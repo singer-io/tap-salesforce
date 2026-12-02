@@ -136,6 +136,7 @@ class BulkPrefetcher: # pylint: disable=too-many-instance-attributes
         self.bulk = bulk_client
         self._futures = {}
         self._submitted_at = {}
+        self._submitted_jobs = {}
         self._gate = RequestGate()
         self._loop = None
         self._stop = None
@@ -197,20 +198,30 @@ class BulkPrefetcher: # pylint: disable=too-many-instance-attributes
 
     def take(self, stream):
         """Return (job_id, batch_id, batch_status) of a prefetched stream, blocking until the
-        batch is built. Returns None if the stream was not prefetched or the prefetch failed,
-        so the caller submits the job itself and reports any real error."""
+        batch is built.
+
+        If the prefetch failed before its job was submitted, return None: the caller submits the
+        job itself. If it failed only while waiting for the batch, the job already exists, so it
+        is returned with batch_status None and the caller polls it instead of creating a second
+        job and abandoning the first."""
         future = self._futures.pop(stream, None)
         if future is None:
             return None
         try:
-            return future.result(timeout=MAX_PREFETCH_WAIT_SECONDS + TAKE_GRACE_SECONDS)
+            result = future.result(timeout=MAX_PREFETCH_WAIT_SECONDS + TAKE_GRACE_SECONDS)
         except Exception as ex: # pylint: disable=broad-except
             future.cancel()
-            self._submitted_at.pop(stream, None)
-            LOGGER.warning("%s: Bulk job prefetch failed (%s), submitting the job again",
-                           stream, ex)
-            return None
-
+            submitted = self._submitted_jobs.pop(stream, None)
+            if submitted is None:
+                self._submitted_at.pop(stream, None)
+                LOGGER.warning("%s: Bulk job prefetch failed (%s), submitting the job again",
+                               stream, ex)
+                return None
+            LOGGER.warning("%s: waiting for the prefetched Bulk job %s failed (%s), polling it "
+                           "directly", stream, submitted[0], ex)
+            return submitted + (None,)
+        self._submitted_jobs.pop(stream, None)
+        return result
     def submitted_at(self, stream):
         """Return the time taken before the Bulk job of a prefetched stream was submitted, or
         None. The job's result is a snapshot of that moment: records that changed after it are
@@ -223,6 +234,7 @@ class BulkPrefetcher: # pylint: disable=too-many-instance-attributes
         await self._run_blocking(self.bulk.check_bulk_quota_usage)
         job_id, batch_id = await self._run_blocking(
             self.bulk.submit_query_job, catalog_entry, start_date)
+        self._submitted_jobs[stream] = (job_id, batch_id)
 
         deadline = time.monotonic() + MAX_PREFETCH_WAIT_SECONDS
         batch_status = await self._run_blocking(self.bulk._get_batch, job_id, batch_id)
