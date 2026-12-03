@@ -154,15 +154,22 @@ class Bulk():
             for result in self.get_batch_results(job_id, batch_id, catalog_entry):
                 yield result
 
-    def submit_query_job(self, catalog_entry, start_date):
+    def submit_query_job(self, catalog_entry, start_date, on_batch_added=None):
         """Create a job, add the stream's query as its batch and close the job.
         Returns (job_id, batch_id). If a step fails the job is not left open: it is closed
-        (best effort) before the error is raised."""
+        (best effort) before the error is raised.
+
+        on_batch_added(job_id, batch_id) is called as soon as the batch exists. From then on the
+        export is built whatever happens next (also if closing the job fails), so a caller that
+        loses the return value to an error can still find the export instead of submitting it
+        again."""
         stream = catalog_entry['stream']
         job_id = self._create_job(catalog_entry)
         batch_id = None
         try:
             batch_id = self._add_batch(catalog_entry, job_id, start_date)
+            if on_batch_added:
+                on_batch_added(job_id, batch_id)
             self._close_job(job_id)
         except TapSalesforcePrefetchStopped:
             # The tap is stopping: the gate refuses the request that would close the job

@@ -363,6 +363,60 @@ class TestBulkPrefetch(unittest.TestCase):
         self.assertEqual(out.getvalue().count('"type": "RECORD"'), 3)
         self.assertTrue(any('polling it directly' in call.args[0] for call in warning.call_args_list))
 
+    def test_export_is_reused_when_closing_its_job_failed(self):
+        """The batch was added, closing the job failed (also the cleanup attempt): the export is
+        being built, so the stream must poll it and not submit a second one."""
+        server = FakeBulkServer()
+        patches = bulk_patches(server)
+        patches[3] = mock.patch('tap_salesforce.salesforce.Bulk._close_job',
+                                side_effect=RuntimeError('close failed'))
+        sf = Salesforce(default_start_date='2020-01-01T00:00:00Z', api_type='BULK',
+                        bulk_prefetch_streams=1)
+        out = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            stack.enter_context(contextlib.redirect_stdout(out))
+            try:
+                do_sync(sf, {'streams': self.streams[:1]}, {})
+            finally:
+                sf.close()
+
+        self.assertEqual(server.created, ['S0'])  # one job, no second export
+        self.assertEqual(out.getvalue().count('"type": "RECORD"'), 3)
+
+    def test_no_second_export_while_the_submission_outcome_is_unknown(self):
+        """take() gives up waiting while submit_query_job is still running (its batch may or may
+        not exist yet): it must not let the stream submit a second export."""
+        server = FakeBulkServer()
+        release = threading.Event()
+        batch_requested = threading.Event()
+
+        def add_batch_blocked(catalog_entry, job_id, start_date, **_):
+            batch_requested.set()
+            release.wait(10)
+            return server.add_batch(catalog_entry, job_id, start_date)
+
+        patches = bulk_patches(server)
+        patches[2] = mock.patch('tap_salesforce.salesforce.Bulk._add_batch',
+                                side_effect=add_batch_blocked)
+        sf = Salesforce(default_start_date='2020-01-01T00:00:00Z', api_type='BULK',
+                        bulk_prefetch_streams=1)
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            stack.enter_context(mock.patch.object(bulk_prefetch, 'MAX_PREFETCH_WAIT_SECONDS', 0))
+            stack.enter_context(mock.patch.object(bulk_prefetch, 'TAKE_GRACE_SECONDS', 0.3))
+            try:
+                sf.prefetch_bulk_jobs(self.streams[:1], {})
+                self.assertTrue(batch_requested.wait(5))
+                with self.assertRaisesRegex(TapSalesforceException, 'not submitting a second'):
+                    sf.take_prefetched_bulk_job('S0')
+            finally:
+                release.set()
+                sf.close()
+        self.assertEqual(server.created, ['S0'])  # the foreground did not create another job
+
     def test_job_is_closed_when_submitting_it_fails(self):
         # pylint: disable=protected-access
         client = Bulk(Salesforce(default_start_date='2020-01-01T00:00:00Z', api_type='BULK'))
