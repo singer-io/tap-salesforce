@@ -11,3 +11,6 @@ class TapSalesforceBulkAPIDisabledException(TapSalesforceException):
 
 class Client406Error(Exception):
     pass
+
+class TapSalesforcePrefetchStopped(TapSalesforceException):
+    pass

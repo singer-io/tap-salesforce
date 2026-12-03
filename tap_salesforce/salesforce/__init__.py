@@ -1,4 +1,5 @@
 import datetime
+import itertools
 import json
 import re
 import threading
@@ -12,10 +13,13 @@ import singer.utils as singer_utils
 from singer import metadata, metrics
 
 from tap_salesforce.salesforce.bulk import Bulk
+from tap_salesforce.salesforce.bulk_prefetch import (
+    BulkPrefetcher, GatedAdapter, shutdown_requested)
 from tap_salesforce.salesforce.rest import Rest, API_VERSION
 from tap_salesforce.salesforce.exceptions import (
     TapSalesforceException,
     TapSalesforceQuotaExceededException,
+    TapSalesforcePrefetchStopped,
     Client406Error)
 
 LOGGER = singer.get_logger()
@@ -27,6 +31,8 @@ REFRESH_TOKEN_EXPIRATION_PERIOD = 900
 BULK_API_TYPE = "BULK"
 REST_API_TYPE = "REST"
 BATCH_DESCRIBE_SIZE = 25
+MAX_BULK_PREFETCH_STREAMS = 10
+DEFAULT_BULK_PREFETCH_STREAMS = 3
 
 STRING_TYPES = set([
     'id',
@@ -226,7 +232,8 @@ class Salesforce():
                  api_type=None,
                  lookback_window=None,
                  config_path=None,
-                 instance_url=None):
+                 instance_url=None,
+                 bulk_prefetch_streams=None):
         self.api_type = api_type.upper() if api_type else None
         self.refresh_token = refresh_token
         self.token = token
@@ -234,6 +241,8 @@ class Salesforce():
         self.sf_client_id = sf_client_id
         self.sf_client_secret = sf_client_secret
         self.session = requests.Session()
+        for prefix in ('https://', 'http://'):
+            self.session.mount(prefix, GatedAdapter())
         self.access_token = None
         self.instance_url = self._normalize_instance_url(instance_url)
         # locked at init: True when instance_url was provided, False for refresh_token flow
@@ -250,14 +259,58 @@ class Salesforce():
         self.select_fields_by_default = select_fields_by_default is True or (isinstance(select_fields_by_default, str) and select_fields_by_default.lower() == 'true')
         self.default_start_date = default_start_date
         self.rest_requests_attempted = 0
+        self._request_count_lock = threading.Lock()
         self.jobs_completed = 0
         self.login_timer = None
         self.data_url = "{}/services/data/v{}.0/{}"
         self.pk_chunking = False
         self.lookback_window = lookback_window
+        self.bulk_prefetch_streams = self._parse_bulk_prefetch_streams(bulk_prefetch_streams)
+        self.bulk_prefetcher = None
 
         # validate start_date
         singer_utils.strptime_to_utc(default_start_date)
+
+    @staticmethod
+    def _parse_bulk_prefetch_streams(value):
+        if value is None or value == '':
+            return DEFAULT_BULK_PREFETCH_STREAMS
+        streams_ahead = None
+        if isinstance(value, float) and value.is_integer():
+            streams_ahead = int(value)
+        elif isinstance(value, int) and not isinstance(value, bool):
+            streams_ahead = value
+        elif isinstance(value, str) and re.fullmatch(r'\s*[+-]?[0-9]+\s*', value):
+            streams_ahead = int(value)
+        if streams_ahead is None or not 0 <= streams_ahead <= MAX_BULK_PREFETCH_STREAMS:
+            raise TapSalesforceException(
+                "bulk_prefetch_streams must be an integer between 0 and {}, was: {}".format(
+                    MAX_BULK_PREFETCH_STREAMS, value))
+        return streams_ahead
+
+    def prefetch_bulk_jobs(self, catalog_entries, state):
+        """Start the Bulk jobs of the first `bulk_prefetch_streams + 1` of the given streams
+        (the stream about to be read and the ones after it), so Salesforce builds them while
+        earlier streams are read."""
+        if self.api_type != BULK_API_TYPE or not self.bulk_prefetch_streams:
+            return
+        if self.bulk_prefetcher is None:
+            self.bulk_prefetcher = BulkPrefetcher(Bulk(self))
+        for catalog_entry in itertools.islice(catalog_entries, self.bulk_prefetch_streams + 1):
+            self.bulk_prefetcher.prefetch(catalog_entry, self.get_start_date(state, catalog_entry))
+
+    def take_prefetched_bulk_job(self, stream):
+        return self.bulk_prefetcher.take(stream) if self.bulk_prefetcher else None
+
+    def prefetched_submission_time(self, stream):
+        """Time taken before the prefetched Bulk job of the stream was submitted, or None."""
+        return self.bulk_prefetcher.submitted_at(stream) if self.bulk_prefetcher else None
+
+    def close(self):
+        if self.bulk_prefetcher:
+            self.bulk_prefetcher.close()
+        if self.login_timer:
+            self.login_timer.cancel()
 
     @staticmethod
     def _normalize_instance_url(instance_url):
@@ -326,8 +379,14 @@ class Salesforce():
                           (requests.exceptions.ConnectionError, requests.exceptions.Timeout, Client406Error),
                           max_tries=6,
                           factor=2,
+                          giveup=lambda _exception: shutdown_requested(),
                           on_backoff=log_backoff_attempt)
     def _make_request(self, http_method, url, headers=None, body=None, stream=False, params=None):
+        # Checked before every attempt, so a retry that was waiting in backoff when the prefetcher
+        # shut down does not send a request after it
+        if shutdown_requested():
+            raise TapSalesforcePrefetchStopped(
+                "Bulk prefetch is shutting down, {} {} was not sent".format(http_method, url))
         request_timeout = 5 * 60 # 5 minute request timeout
         try:
             if http_method == "GET":
@@ -361,7 +420,8 @@ class Salesforce():
             raise ex
 
         if resp.headers.get('Sforce-Limit-Info') is not None:
-            self.rest_requests_attempted += 1
+            with self._request_count_lock:
+                self.rest_requests_attempted += 1
             self.check_rest_quota_usage(resp.headers)
 
         return resp

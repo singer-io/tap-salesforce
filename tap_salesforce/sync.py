@@ -189,6 +189,10 @@ def sync_records(sf, catalog_entry, state, counter):
         singer.write_message(activate_version_message)
         state = set_stream_version(catalog_entry, state, None)
 
+    # A prefetched job holds the records of the moment it was submitted, so a bookmark must not
+    # move past that moment: a record changed since then is not in the result.
+    prefetch_submitted_at = sf.prefetched_submission_time(stream)
+
     # If pk_chunking is set, and selected streams has replication key then only write a bookmark at the end
     if sf.pk_chunking and replication_key:
         # Write a bookmark with the highest value we've seen
@@ -198,12 +202,13 @@ def sync_records(sf, catalog_entry, state, counter):
             replication_key,
             singer_utils.strftime(chunked_bookmark))
     elif replication_key and not replication_key_value:
-        # If no records are synced update bookmark with the start_time
+        # If no records are synced update bookmark with the start_time, capped at the time
+        # before the prefetched job was submitted
         state = singer.set_bookmark(
             state,
             catalog_entry['tap_stream_id'],
             replication_key,
-            singer_utils.strftime(start_time))
+            singer_utils.strftime(min(start_time, prefetch_submitted_at or start_time)))
 
 
 def fix_record_loosetype(rec, schema):

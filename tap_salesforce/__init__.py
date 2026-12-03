@@ -70,6 +70,18 @@ def get_replication_key(sobject_name, fields):
 def stream_is_selected(mdata):
     return mdata.get((), {}).get('selected', False)
 
+def bulk_jobs_to_prefetch(sf, catalog_entries, state):
+    """Yield the streams that will start a new Bulk job (not unselected, blacklisted or resuming)."""
+    blacklisted = sf.get_blacklisted_objects()
+    for catalog_entry in catalog_entries:
+        tap_stream_id = catalog_entry['tap_stream_id']
+        if not stream_is_selected(metadata.to_map(catalog_entry['metadata'])) \
+                or tap_stream_id in blacklisted \
+                or (singer.get_bookmark(state, tap_stream_id, 'JobID')
+                    and singer.get_bookmark(state, tap_stream_id, 'BatchIDs')):
+            continue
+        yield catalog_entry
+
 def build_state(raw_state, catalog):
     state = deepcopy(raw_state)
     state.pop("bookmarks", None)
@@ -306,7 +318,7 @@ def do_sync(sf, catalog, state):
     else:
         LOGGER.info("Starting sync")
 
-    for catalog_entry in catalog["streams"]:
+    for index, catalog_entry in enumerate(catalog["streams"]):
         stream_version = get_stream_version(catalog_entry, state)
         stream = catalog_entry['stream']
         stream_alias = catalog_entry.get('stream_alias')
@@ -383,6 +395,8 @@ def do_sync(sf, catalog, state):
                 singer.write_message(activate_version_message)
                 set_stream_version(catalog_entry, state, stream_version)
 
+            sf.prefetch_bulk_jobs(
+                bulk_jobs_to_prefetch(sf, catalog["streams"][index:], state), state)
             counter = sync_stream(sf, catalog_entry, state)
             LOGGER.info("%s: Completed sync (%s rows)", stream_name, counter.value)
 
@@ -419,6 +433,7 @@ def main_impl():
             default_start_date=CONFIG.get('start_date'),
             api_type=CONFIG.get('api_type'),
             lookback_window=lookback_window,
+            bulk_prefetch_streams=CONFIG.get('bulk_prefetch_streams'),
             config_path=args.config_path)
         sf.login()
 
@@ -438,8 +453,7 @@ def main_impl():
                 LOGGER.debug(
                     "Replication used %s Bulk API jobs towards the Salesforce quota.",
                     sf.jobs_completed)
-            if sf.login_timer:
-                sf.login_timer.cancel()
+            sf.close()
 
 
 def main():
