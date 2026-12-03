@@ -88,20 +88,17 @@ UNSUPPORTED_BULK_API_SALESFORCE_OBJECTS = set(['FieldSecurityClassification',
                                                'UndecidedEventRelation',
                                                'OrderStatus'])
 
-# These objects' Bulk API queries are known to sometimes fail for reasons
-# tied to the org's own licensing/environment (Data.com license, BYOK key
-# management connectivity) rather than a universal Bulk API restriction --
-# some orgs CAN query them successfully. Because of that, they are not in
-# UNSUPPORTED_BULK_API_SALESFORCE_OBJECTS above (which would hide them from
-# every org). Instead:
+# These objects can have org-specific access issues, rather than a universal
+# Bulk API restriction -- some orgs CAN query them successfully. Because of
+# that, they are not in UNSUPPORTED_BULK_API_SALESFORCE_OBJECTS above (which
+# would hide them from every org). Instead:
 #   - At discovery time, Salesforce.check_org_environment_object_accessible()
-#     probes each of these objects individually and excludes it from this
-#     run's catalog only if the org-environment restriction is detected.
+#     probes each object individually and excludes it only when a permanent
+#     licensing restriction is detected.
 #   - At sync time, Bulk.query() (via _is_org_environment_batch_failure() in
-#     bulk.py) remains as a defense-in-depth fallback that skips the stream
-#     instead of failing the whole sync, in case a stale/cached catalog
-#     (generated before this discovery check existed, or while the
-#     restriction didn't yet apply) still selects the stream.
+#     bulk.py) remains as a defense-in-depth fallback that skips a stream
+#     only for permanent licensing restrictions. Transient external-service
+#     connectivity errors propagate and fail the sync.
 # See Blacklisting.md's "Datacloud Objects" section.
 ORG_ENVIRONMENT_DEPENDENT_BULK_OBJECTS = set(['DatacloudCompany', 'ExternalEncryptionRootKey'])
 
@@ -588,8 +585,8 @@ class Salesforce():
     def check_org_environment_object_accessible(self, object_name):
         """Best-effort discovery-time accessibility probe for an object listed
         in ORG_ENVIRONMENT_DEPENDENT_BULK_OBJECTS, i.e. one whose Bulk API
-        queries are known to sometimes fail for org-specific
-        licensing/environment reasons rather than a universal restriction.
+        queries may fail for org-specific licensing reasons rather than a
+        universal restriction.
 
         Issues a minimal `SELECT Id FROM <object_name> LIMIT 1` REST query
         (not a Bulk API job -- creating and polling a job for a single-row

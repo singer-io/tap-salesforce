@@ -65,7 +65,7 @@ The `api_type` is used to switch the behavior of the tap between using Salesforc
 
 With `BULK`, if Salesforce rejects job creation because an object "is not supported by the Bulk API", the tap retries that stream through REST only if no records have been returned. This is a reactive fallback, not suffix-based routing: each affected stream can incur a failed Bulk job-creation request on each sync, and its REST extraction consumes REST API quota.
 
-Bulk discovery probes `DatacloudCompany` and `ExternalEncryptionRootKey` and omits them when a recognized org-specific licensing or environment restriction prevents access. A selected stream with such a restriction is skipped only if no records have been processed; failures after partial processing fail the sync. Full-table streams skipped before any records do not activate a replacement version, while successfully queried empty streams activate on completion.
+Bulk discovery probes `DatacloudCompany` and `ExternalEncryptionRootKey` and omits them only when a permanent org-specific licensing restriction prevents access. A selected stream with such a restriction is skipped only if no records have been processed; failures after partial processing fail the sync. Transient external-object connectivity failures (including Salesforce's "Try again" response) fail the sync rather than reporting success with stale data. Full-table streams skipped before any records do not activate a replacement version, successfully queried empty streams activate on completion, and refreshes after the first completed full-table sync activate only after successful completion.
 
 The `lookback_window` (in seconds) subtracts the desired amount of seconds from the bookmark to sync past data. Recommended value: 10 seconds.
 

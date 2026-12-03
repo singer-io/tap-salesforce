@@ -1164,12 +1164,10 @@ class SFBaseTest(BaseCase):
         }
 
         if self.salesforce_api == 'BULK':
-            # DatacloudCompany / ExternalEncryptionRootKey Bulk API queries
-            # can fail for org-specific licensing/environment reasons (Data
-            # Cloud license, BYOK key management connectivity). Discovery
-            # probes these individually and excludes them from this org's
-            # BULK catalog when inaccessible, so they are not reliably
-            # discoverable in BULK mode and should not be required here.
+            # DatacloudCompany / ExternalEncryptionRootKey are optional in
+            # Bulk mode: licensing restrictions can exclude them from
+            # discovery, while transient external-object connectivity errors
+            # fail sync rather than silently excluding the stream.
             # They remain unconditionally discoverable via REST.
             feature_gated_streams = feature_gated_streams | {
                 'DatacloudCompany',

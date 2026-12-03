@@ -439,10 +439,11 @@ class TestBulkQueryRestFallback(unittest.TestCase):
 #        InvalidBatch : Failed to process query: EXTERNAL_OBJECT_EXCEPTION:
 #        We can't connect to your key management service. Try again, or
 #        contact Salesforce Customer Support.
-#      This is an org-environment connectivity restriction, not a tap bug.
+#      This can be transient ("Try again") and must fail the sync rather than
+#      being reported as a successful skip.
 # Neither is a universal structural limitation, so neither is hardcoded as a
-# static object-name blacklist entry -- both are detected at runtime from the
-# batch's stateMessage.
+# static object-name blacklist entry. Permanent licensing restrictions are
+# detected at runtime from the batch's stateMessage.
 # ---------------------------------------------------------------------------
 
 class TestIsOrgEnvironmentBatchFailure(unittest.TestCase):
@@ -460,16 +461,15 @@ class TestIsOrgEnvironmentBatchFailure(unittest.TestCase):
         message = "InvalidBatch : Failed to process query: API_DISABLED_EXCEPTION: Some other API is disabled"
         self.assertTrue(_is_org_environment_batch_failure(message))
 
-    def test_detects_external_object_key_management_connectivity_failure(self):
+    def test_external_object_key_management_connectivity_failure_is_not_permanent(self):
         message = ("InvalidBatch : Failed to process query: EXTERNAL_OBJECT_EXCEPTION: "
                    "We can't connect to your key management service. Try again, or "
                    "contact Salesforce Customer Support.")
-        self.assertTrue(_is_org_environment_batch_failure(message))
+        self.assertFalse(_is_org_environment_batch_failure(message))
 
-    def test_external_object_exception_without_connectivity_wording_not_matched(self):
+    def test_external_object_exception_without_connectivity_wording_not_permanent(self):
         """EXTERNAL_OBJECT_EXCEPTION is also used for unrelated, potentially
-        actionable External Object errors; only the connectivity-specific
-        wording should be treated as an unrecoverable org-environment issue."""
+        actionable External Object errors and is not a permanent restriction."""
         message = "InvalidBatch : Failed to process query: EXTERNAL_OBJECT_EXCEPTION: Some other external object error"
         self.assertFalse(_is_org_environment_batch_failure(message))
 
@@ -519,7 +519,7 @@ class TestBulkQueryStreamUnavailable(unittest.TestCase):
         self.assertIn("DatacloudCompany", str(ctx.exception))
         self.assertIn("DATACLOUD_API_DISABLED_EXCEPTION", str(ctx.exception))
 
-    def test_bulk_query_raises_exception_on_external_object_connectivity_failure(self):
+    def test_bulk_query_propagates_external_object_connectivity_failure(self):
         self._mock_successful_job_setup({
             "state": "Failed",
             "stateMessage": ("InvalidBatch : Failed to process query: EXTERNAL_OBJECT_EXCEPTION: "
@@ -528,10 +528,10 @@ class TestBulkQueryStreamUnavailable(unittest.TestCase):
         })
         catalog_entry = {"stream": "ExternalEncryptionRootKey", "tap_stream_id": "ExternalEncryptionRootKey"}
 
-        with self.assertRaises(TapSalesforceStreamUnavailableException) as ctx:
+        with self.assertRaises(TapSalesforceException) as ctx:
             list(self.bulk._bulk_query(catalog_entry, {}))
-        self.assertIn("ExternalEncryptionRootKey", str(ctx.exception))
         self.assertIn("EXTERNAL_OBJECT_EXCEPTION", str(ctx.exception))
+        self.assertNotIsInstance(ctx.exception, TapSalesforceStreamUnavailableException)
 
     def test_bulk_query_raises_generic_exception_on_unrelated_failure(self):
         """Non-environment batch failures must still raise the generic,
@@ -584,16 +584,15 @@ class TestBulkQuerySkipsOnStreamUnavailable(unittest.TestCase):
 
         self.assertEqual(records, [])
 
-    def test_query_reraises_on_external_object_connectivity_failure(self):
+    def test_query_reraises_permanent_unavailability(self):
         with patch.object(self.bulk, "check_bulk_quota_usage"), \
              patch.object(self.bulk, "_bulk_query",
                           side_effect=TapSalesforceStreamUnavailableException(
-                              "ExternalEncryptionRootKey: EXTERNAL_OBJECT_EXCEPTION: "
-                              "We can't connect to your key management service.")):
+                              "DatacloudCompany: DATACLOUD_API_DISABLED_EXCEPTION")):
             records = []
             with self.assertRaises(TapSalesforceStreamUnavailableException):
                 for record in self.bulk.query(
-                        {"stream": "ExternalEncryptionRootKey", "tap_stream_id": "ExternalEncryptionRootKey"}, {}):
+                        {"stream": "DatacloudCompany", "tap_stream_id": "DatacloudCompany"}, {}):
                     records.append(record)
 
         self.assertEqual(records, [])

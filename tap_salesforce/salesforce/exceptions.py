@@ -16,15 +16,13 @@ class TapSalesforceBulkObjectNotSupportedException(TapSalesforceException):
 
 class TapSalesforceStreamUnavailableException(TapSalesforceException):
     """Raised when a Bulk API batch fails because of a condition tied to the
-    org's own environment, licensing, or permissions -- not a tap bug or a
-    true data/Bulk-API-specific failure -- that makes the target object
-    entirely unqueryable for this org. Known cases:
+    org's own permanent licensing or permissions -- not a tap bug or a true
+    data/Bulk-API-specific failure -- that makes the target object
+    unqueryable for this org. Known cases:
       - A disabled/unlicensed API such as Data.com
         (`DATACLOUD_API_DISABLED_EXCEPTION`).
-      - An external object whose backing service can't be reached, e.g.
-        `ExternalEncryptionRootKey`'s BYOK key management service
-        (`EXTERNAL_OBJECT_EXCEPTION: We can't connect to your key management
-        service...`).
+    Transient external-object connectivity failures are not represented by
+    this exception; they fail the sync rather than being silently skipped.
     Callers catch this to skip the affected stream instead of failing the
     whole sync, since the REST API would hit the identical restriction.
     """

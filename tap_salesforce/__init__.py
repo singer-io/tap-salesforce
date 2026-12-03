@@ -101,6 +101,7 @@ def build_state(raw_state, catalog):
             state = singer.set_bookmark(state, tap_stream_id, 'JobHighestBookmarkSeen', current_bookmark)
 
         if replication_method == 'INCREMENTAL':
+            state.get('completed_full_table_syncs', {}).pop(tap_stream_id, None)
             replication_key = catalog_metadata.get((), {}).get('replication-key')
             replication_key_value = singer.get_bookmark(raw_state,
                                                         tap_stream_id,
@@ -119,6 +120,8 @@ def build_state(raw_state, catalog):
             )
             if version is None or was_incremental:
                 state = set_stream_version(catalog_entry, state, None)
+            if was_incremental:
+                state.get('completed_full_table_syncs', {}).pop(tap_stream_id, None)
 
     return state
 

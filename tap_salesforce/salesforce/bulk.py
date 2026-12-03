@@ -114,16 +114,10 @@ def _is_org_environment_batch_failure(state_message):
         Other Salesforce APIs disabled for a given org/edition raise the
         same '<NAME>_API_DISABLED_EXCEPTION' (or bare 'API_DISABLED_EXCEPTION')
         pattern, so match on that suffix rather than hardcoding DATACLOUD_ only.
-      - External objects whose backing service is unreachable, e.g. querying
-        ExternalEncryptionRootKey (a BYOK-backed external object) when the
-        org's key management service can't be reached:
-            InvalidBatch : Failed to process query: EXTERNAL_OBJECT_EXCEPTION:
-            We can't connect to your key management service. Try again, or
-            contact Salesforce Customer Support.
-        EXTERNAL_OBJECT_EXCEPTION is also used for other, unrelated External
-        Object errors, so this only matches when the message also mentions
-        connectivity ('connect'), to avoid masking genuinely actionable
-        failures under this same generic error code.
+      - EXTERNAL_OBJECT_EXCEPTION connectivity failures are deliberately not
+        treated as permanent unavailability. Salesforce's message can say
+        "Try again", so those failures must propagate rather than silently
+        skipping a stream and reporting a successful sync.
 
     This is intentionally NOT a static object-name blacklist entry: whether
     these failures occur depends on the org's licensing/environment, not the
@@ -132,8 +126,6 @@ def _is_org_environment_batch_failure(state_message):
     if not state_message:
         return False
     if 'API_DISABLED_EXCEPTION' in state_message:
-        return True
-    if 'EXTERNAL_OBJECT_EXCEPTION' in state_message and 'connect' in state_message.lower():
         return True
     return False
 

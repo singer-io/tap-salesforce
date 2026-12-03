@@ -212,6 +212,31 @@ class TestSyncStreamSkipsUnavailableStream(unittest.TestCase):
         self.assertEqual(state["versions"]["ExternalEncryptionRootKey"], 123)
         self.assertIsNone(state["current_stream"])
 
+    def test_do_sync_does_not_pre_activate_unseen_full_table_on_failure(self):
+        sf = _make_sf()
+        sf.get_blacklisted_objects = mock.Mock(return_value=set())
+        sf.query = mock.Mock(
+            side_effect=TapSalesforceStreamUnavailableException("Cannot query object"))
+        entry = {
+            "stream": "ExternalEncryptionRootKey",
+            "tap_stream_id": "ExternalEncryptionRootKey",
+            "schema": {"type": "object", "properties": {}},
+            "metadata": [{"breadcrumb": [], "metadata": {
+                "selected": True,
+                "replication-method": "FULL_TABLE",
+                "table-key-properties": [],
+            }}],
+        }
+        state = {}
+
+        with mock.patch('singer.write_message') as write_message, \
+                mock.patch('singer.write_schema'), mock.patch('singer.write_state'):
+            do_sync(sf, {"streams": [entry]}, state)
+
+        write_message.assert_not_called()
+        self.assertNotIn("ExternalEncryptionRootKey", state.get("versions", {}))
+        self.assertIsNone(state["current_stream"])
+
     @mock.patch('tap_salesforce.salesforce.Salesforce.query', return_value=iter(()))
     def test_successful_empty_full_table_activates_version(self, _mock_query):
         entry = {

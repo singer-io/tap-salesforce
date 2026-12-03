@@ -1,10 +1,10 @@
 # Changelog
 
 ## 2.12.0
-  - Preserve existing full-table versions during state preparation, but clear prior incremental versions when switching to full-table so the new version activates before the first record and after completion.
+  - Preserve existing full-table versions during state preparation, but clear prior incremental versions when switching to full-table so the new version activates before the first record and after completion. Track completed full-table syncs separately so later snapshots activate only after successful completion. [#219](https://github.com/singer-io/tap-salesforce/pull/219)
   - Replace suffix-based prediction of Bulk-API-unsupported objects with a runtime fallback: when Salesforce rejects Bulk job creation for an object with "is not supported by the Bulk API", the tap now falls back to the REST API for that stream instead of excluding it from discovery. [#219](https://github.com/singer-io/tap-salesforce/pull/219)
-  - Skip streams that cannot be queried because of org-specific licensing or environment restrictions (e.g. `DATACLOUD_API_DISABLED_EXCEPTION` or `EXTERNAL_OBJECT_EXCEPTION`/"can't connect to your key management service") only before any records have been processed. A failure after partial processing fails the sync instead of reporting success or writing completion state.
-  - In Bulk discovery, probe `DatacloudCompany` and `ExternalEncryptionRootKey` and omit them only when the org-specific restriction is confirmed; accessible objects remain discoverable.
+  - Skip streams only for confirmed org-specific licensing restrictions and only before any records have been processed; the sync logs the skipped stream and continues. Transient `EXTERNAL_OBJECT_EXCEPTION` connectivity failures propagate and fail the sync rather than reporting success with stale data.
+  - In Bulk discovery, probe `DatacloudCompany` and `ExternalEncryptionRootKey` and omit them only when a permanent licensing restriction is confirmed; transient probe failures leave the objects discoverable. Re-discovery can remove a previously selected stream when that restriction is confirmed.
   - Defer initial full-table version activation until the first record to avoid activating an empty replacement for an unavailable stream. Successfully queried empty full-table streams still activate their version on completion.
 
 ## 2.11.0

@@ -80,36 +80,31 @@ not active:
 InvalidBatch : Failed to process query: DATACLOUD_API_DISABLED_EXCEPTION: Your organization doesn't have permission to access the Data.com API
 ```
 
-A related, separately-detected variant is a Bulk API batch failing because an
-external object's backing service can't be reached, e.g. `ExternalEncryptionRootKey`
-(a BYOK-backed external object) when the org's key management service is
-unreachable:
+An external object's backing service can also be temporarily unreachable, e.g.
+`ExternalEncryptionRootKey` (a BYOK-backed external object) when the org's key
+management service is unavailable:
 
 ```
 InvalidBatch : Failed to process query: EXTERNAL_OBJECT_EXCEPTION: We can't connect to your key management service. Try again, or contact Salesforce Customer Support.
 ```
 
-Because both of these depend on the org's own licensing, permissions, or
-connected external services rather than being a universal structural
-restriction, neither is handled via a static object-name blacklist entry.
+The `EXTERNAL_OBJECT_EXCEPTION` example explicitly says "Try again", so it is
+treated as a potentially transient failure, not permanent unavailability.
+Neither condition is handled via a static object-name blacklist entry.
 Instead:
 - At **discovery time**, `Salesforce.check_org_environment_object_accessible()`
   (`tap_salesforce/salesforce/__init__.py`) issues a minimal, single-record
   REST query (`SELECT Id FROM <object> LIMIT 1`) for each object listed in
   `ORG_ENVIRONMENT_DEPENDENT_BULK_OBJECTS`, and `do_discover()` excludes the
-  object from that run's catalog only if the failure matches one of the
-  known org-environment restriction patterns below. Any other probe failure
-  (network blip, unrelated error, etc.) fails open and keeps the object in
-  the catalog, so a flaky probe never silently hides a stream for every org.
+  object from that run's catalog only if the failure confirms a permanent
+  licensing restriction. Transient connectivity and other probe failures
+  fail open and keep the object in the catalog.
 - At **sync time**, `Bulk.query()` (`tap_salesforce/salesforce/bulk.py`)
-  independently detects the same patterns in a failed batch's `stateMessage`
-  (via `_is_org_environment_batch_failure()`) and skips the affected stream
-  with a warning instead of raising a fatal exception. This remains in place
-  as a defense-in-depth fallback for catalogs generated before the discovery
-  check existed, or where access changed between discovery and sync.
-(`EXTERNAL_OBJECT_EXCEPTION` is also used for other, unrelated External
-Object errors, so it is only matched here when the message also mentions
-connectivity, to avoid masking genuinely actionable failures.)
+  skips only known permanent licensing restrictions. Transient connectivity
+  errors propagate and fail the sync instead of reporting success with stale
+  data. This remains in place as a defense-in-depth fallback for catalogs
+  generated before the discovery check existed, or where access changed
+  between discovery and sync.
 
 ## Bulk API
 
