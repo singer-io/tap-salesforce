@@ -63,6 +63,10 @@ The `start_date` is used by the tap as a bound on SOQL queries when searching fo
 
 The `api_type` is used to switch the behavior of the tap between using Salesforce's "REST" and "BULK" APIs. When new fields are discovered in Salesforce objects, the `select_fields_by_default` key describes whether or not the tap will select those fields by default.
 
+With `BULK`, if Salesforce rejects job creation because an object "is not supported by the Bulk API", the tap retries that stream through REST only if no records have been returned. This is a reactive fallback, not suffix-based routing: each affected stream can incur a failed Bulk job-creation request on each sync, and its REST extraction consumes REST API quota.
+
+Bulk discovery probes `DatacloudCompany` and `ExternalEncryptionRootKey` and omits them only when a permanent org-specific licensing restriction prevents access. A selected stream with such a restriction is skipped only if no records have been processed; failures after partial processing fail the sync. Transient external-object connectivity failures (including Salesforce's "Try again" response) fail the sync rather than reporting success with stale data. New incremental versions activate only after a record is available or an empty query completes. Full-table streams skipped before any records do not activate a replacement version, successfully queried empty streams activate on completion, and refreshes after the first completed full-table sync—including legacy states—activate only after successful completion.
+
 The `lookback_window` (in seconds) subtracts the desired amount of seconds from the bookmark to sync past data. Recommended value: 10 seconds.
 
 ## Run Discovery

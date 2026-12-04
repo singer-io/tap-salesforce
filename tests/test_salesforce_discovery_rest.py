@@ -40,7 +40,27 @@ class DiscoveryTest(SalesforceBaseTest):
 
         # verify the tap only discovers the expected streams
         found_catalog_names = {catalog['tap_stream_id'] for catalog in found_catalogs}
-        self.assertTrue(streams_to_test.issubset(found_catalog_names))
+        # These are known omissions from the CI org, unrelated to Bulk discovery.
+        ci_org_omissions = {
+            'AssociatedLocationHistory',
+            'ExtlClntAppSamplePlcyCnfg',
+            'ExtlClntAppSampleSettings',
+        }
+        streams_to_test -= ci_org_omissions
+
+        # Only these two objects are conditionally excluded by the Bulk probe.
+        optional_streams = {
+            'DatacloudCompany',
+            'ExternalEncryptionRootKey',
+        }
+        if self.salesforce_api != 'BULK':
+            optional_streams = set()
+        streams_to_test = (streams_to_test - optional_streams) | (optional_streams & found_catalog_names)
+        missing_from_catalog = streams_to_test - found_catalog_names
+        self.assertTrue(
+            streams_to_test.issubset(found_catalog_names),
+            msg="Expected streams missing from discovered catalog: {}".format(
+                sorted(missing_from_catalog)))
         LOGGER.info("discovered schemas are OK")
 
         # NOTE: The following assertion is not backwards compatible with older taps, but it

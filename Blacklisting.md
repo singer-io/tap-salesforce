@@ -71,6 +71,41 @@ The error messages for this type, when failed, are not very descriptive.
 An unexpected error occurred. Please include this ErrorId if you contact support: ##########-##### (##########)
 ```
 
+One specific, more descriptive variant of this category is a Bulk API batch
+failing with an `*_API_DISABLED_EXCEPTION` (e.g. `DATACLOUD_API_DISABLED_EXCEPTION`
+when querying `DatacloudCompany`), reported when the org's Data.com license is
+not active:
+
+```
+InvalidBatch : Failed to process query: DATACLOUD_API_DISABLED_EXCEPTION: Your organization doesn't have permission to access the Data.com API
+```
+
+An external object's backing service can also be temporarily unreachable, e.g.
+`ExternalEncryptionRootKey` (a BYOK-backed external object) when the org's key
+management service is unavailable:
+
+```
+InvalidBatch : Failed to process query: EXTERNAL_OBJECT_EXCEPTION: We can't connect to your key management service. Try again, or contact Salesforce Customer Support.
+```
+
+The `EXTERNAL_OBJECT_EXCEPTION` example explicitly says "Try again", so it is
+treated as a potentially transient failure, not permanent unavailability.
+Neither condition is handled via a static object-name blacklist entry.
+Instead:
+- At **discovery time**, `Salesforce.check_org_environment_object_accessible()`
+  (`tap_salesforce/salesforce/__init__.py`) issues a minimal, single-record
+  REST query (`SELECT Id FROM <object> LIMIT 1`) for each object listed in
+  `ORG_ENVIRONMENT_DEPENDENT_BULK_OBJECTS`, and `do_discover()` excludes the
+  object from that run's catalog only if the failure confirms a permanent
+  licensing restriction. Transient connectivity and other probe failures
+  fail open and keep the object in the catalog.
+- At **sync time**, `Bulk.query()` (`tap_salesforce/salesforce/bulk.py`)
+  skips only known permanent licensing restrictions. Transient connectivity
+  errors propagate and fail the sync instead of reporting success with stale
+  data. This remains in place as a defense-in-depth fallback for catalogs
+  generated before the discovery check existed, or where access changed
+  between discovery and sync.
+
 ## Bulk API
 
 ### Unsupported Fields

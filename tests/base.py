@@ -1127,8 +1127,14 @@ class SalesforceBaseTest(BaseCase):
         streams = set(self.expected_metadata().keys())
 
         if self.salesforce_api == 'BULK':
-            return streams.difference(self.rest_only_streams())
+            streams = streams.difference(self.rest_only_streams())
+            # DatacloudCompany / ExternalEncryptionRootKey are optional in
+            # Bulk mode: licensing restrictions can exclude them from
+            # discovery, while transient external-object connectivity errors
+            # fail sync rather than silently excluding the stream.
+            streams = streams.difference({'DatacloudCompany', 'ExternalEncryptionRootKey'})
         return streams
+
 
     def child_streams(self):
         """
