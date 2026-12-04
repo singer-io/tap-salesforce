@@ -16,7 +16,7 @@ fail rather than being reported as a successful stream completion.
 import unittest
 from unittest import mock
 
-from tap_salesforce import Salesforce, do_sync, metrics
+from tap_salesforce import Salesforce, build_state, do_sync, metrics
 from tap_salesforce.sync import sync_records, sync_stream
 from tap_salesforce.salesforce.exceptions import TapSalesforceStreamUnavailableException
 
@@ -174,8 +174,7 @@ class TestSyncStreamSkipsUnavailableStream(unittest.TestCase):
                     self.assertIn("JobHighestBookmarkSeen", state["bookmarks"]["Account"])
                 messages = [call.args[0].asdict()["type"]
                             for call in write_message.call_args_list]
-                self.assertEqual(messages, ["RECORD"] if replication_key else
-                                 ["ACTIVATE_VERSION", "RECORD"])
+                self.assertEqual(messages, ["ACTIVATE_VERSION", "RECORD"])
 
     def test_do_sync_skipped_full_table_preserves_version_and_continues(self):
         sf = _make_sf()
@@ -236,6 +235,63 @@ class TestSyncStreamSkipsUnavailableStream(unittest.TestCase):
         write_message.assert_not_called()
         self.assertNotIn("ExternalEncryptionRootKey", state.get("versions", {}))
         self.assertIsNone(state["current_stream"])
+
+    def test_do_sync_does_not_pre_activate_new_incremental_version_when_unavailable(self):
+        sf = _make_sf()
+        sf.get_blacklisted_objects = mock.Mock(return_value=set())
+        sf.query = mock.Mock(
+            side_effect=TapSalesforceStreamUnavailableException("Cannot query object"))
+        entry = {
+            "stream": "Account",
+            "tap_stream_id": "Account",
+            "schema": {"type": "object", "properties": {}},
+            "metadata": [{"breadcrumb": [], "metadata": {
+                "selected": True,
+                "replication-method": "INCREMENTAL",
+                "replication-key": "SystemModstamp",
+                "valid-replication-keys": ["SystemModstamp"],
+                "table-key-properties": ["Id"],
+            }}],
+        }
+        state = build_state(
+            {
+                "bookmarks": {"Account": {}},
+                "completed_full_table_syncs": {"Account": True},
+                "versions": {},
+            },
+            {"streams": [entry]},
+        )
+
+        with mock.patch('singer.write_message') as write_message, \
+                mock.patch('singer.write_schema'), mock.patch('singer.write_state'):
+            do_sync(sf, {"streams": [entry]}, state)
+
+        write_message.assert_not_called()
+        self.assertIsNone(state.get("versions", {}).get("Account"))
+        self.assertIsNone(state["current_stream"])
+
+    @mock.patch('tap_salesforce.salesforce.Salesforce.query', return_value=iter(()))
+    def test_new_incremental_version_activates_after_successful_empty_query(self, _mock_query):
+        entry = {
+            "stream": "Account",
+            "tap_stream_id": "Account",
+            "schema": {"type": "object", "properties": {}},
+            "metadata": [{"breadcrumb": [], "metadata": {
+                "replication-key": "SystemModstamp",
+            }}],
+        }
+        state = {}
+
+        with mock.patch('singer.write_message') as write_message, \
+                mock.patch('singer.write_state'):
+            counter = sync_stream(_make_sf(), entry, state)
+
+        self.assertEqual(counter.value, 0)
+        self.assertEqual(
+            [call.args[0].asdict()["type"] for call in write_message.call_args_list],
+            ["ACTIVATE_VERSION"],
+        )
+        self.assertIn("Account", state["versions"])
 
     @mock.patch('tap_salesforce.salesforce.Salesforce.query', return_value=iter(()))
     def test_successful_empty_full_table_activates_version(self, _mock_query):

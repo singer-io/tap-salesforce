@@ -153,25 +153,20 @@ def sync_records(sf, catalog_entry, state, counter):
                                                              version=stream_version)
     replication_key_value = None
 
-    # A full-table stream that has never completed a full-table sync should
-    # activate its version before its first record. Later full-table snapshots
-    # activate only after the query completes, so a failed refresh cannot
-    # replace the last complete snapshot with partial data. We can't decide
-    # this in do_sync() ahead of calling sync_stream(): whether the stream is
-    # actually queryable for this org
-    # (see TapSalesforceStreamUnavailableException) is only knowable once
-    # sf.query() is iterated, and writing ACTIVATE_VERSION before that is
-    # known would risk telling version-aware targets to make an empty
-    # version current if the query turns out to fail. So instead the write
-    # is deferred until the first record is actually about to be emitted --
-    # if sf.query() raises before yielding anything, this message is never
-    # sent.
+    # Defer new-version activation until the query yields a record, so an
+    # unavailable stream cannot replace a target's existing snapshot. For
+    # full-table streams, the completion marker distinguishes later snapshots
+    # (which activate only after the query completes) from the first snapshot.
+    # A successful empty query still activates at completion; a query that
+    # raises before yielding does not activate a new version.
+    existing_stream_version = get_existing_stream_version(state, tap_stream_id)
     completed_full_table_sync = state.get('completed_full_table_syncs', {}).get(tap_stream_id)
     initial_full_table_sync = (
         not replication_key and
-        get_existing_stream_version(state, tap_stream_id) is None and
+        existing_stream_version is None and
         not completed_full_table_sync
     )
+    initial_incremental_sync = bool(replication_key and existing_stream_version is None)
     activate_version_written = False
 
     start_time = singer_utils.now()
@@ -180,12 +175,14 @@ def sync_records(sf, catalog_entry, state, counter):
 
     for rec in sf.query(catalog_entry, state):
         counter.increment()
-        if initial_full_table_sync and not activate_version_written:
-            singer.write_message(activate_version_message)
-            activate_version_written = True
         with Transformer(pre_hook=transform_bulk_data_hook) as transformer:
             rec = transformer.transform(rec, schema)
         rec = fix_record_loosetype(rec, schema)
+        if (initial_full_table_sync or initial_incremental_sync) and not activate_version_written:
+            if initial_incremental_sync:
+                state = set_stream_version(catalog_entry, state, stream_version)
+            singer.write_message(activate_version_message)
+            activate_version_written = True
         singer.write_message(
             singer.RecordMessage(
                 stream=(
@@ -223,6 +220,10 @@ def sync_records(sf, catalog_entry, state, counter):
         singer.write_message(activate_version_message)
         state = set_stream_version(catalog_entry, state, None)
         state.setdefault('completed_full_table_syncs', {})[tap_stream_id] = True
+    elif initial_incremental_sync:
+        if not activate_version_written:
+            state = set_stream_version(catalog_entry, state, stream_version)
+            singer.write_message(activate_version_message)
 
     # If pk_chunking is set, and selected streams has replication key then only write a bookmark at the end
     if sf.pk_chunking and replication_key:

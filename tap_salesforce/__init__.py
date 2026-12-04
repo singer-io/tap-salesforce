@@ -122,6 +122,11 @@ def build_state(raw_state, catalog):
                 state = set_stream_version(catalog_entry, state, None)
             if was_incremental:
                 state.get('completed_full_table_syncs', {}).pop(tap_stream_id, None)
+            elif tap_stream_id in raw_state.get('bookmarks', {}):
+                # Legacy full-table states have no completion marker, but a
+                # stream bookmark entry proves that the stream was previously
+                # processed. Treat it as a completed snapshot during upgrade.
+                state.setdefault('completed_full_table_syncs', {})[tap_stream_id] = True
 
     return state
 
@@ -402,13 +407,10 @@ def do_sync(sf, catalog, state):
                     bookmark or existing_bookmark) # If job is removed, reset to existing bookmark or None
                 singer.write_state(state)
         else:
-            # Tables with a replication_key emit an activate_version at the
-            # beginning of their sync. This is safe to do upfront: when a
-            # version already exists in state, get_stream_version() returns
-            # that same value, so re-sending it here is an idempotent no-op
-            # even if sync_stream() ends up skipping the stream (e.g. via
-            # TapSalesforceStreamUnavailableException) -- no replacement
-            # version is activated, so no data can be discarded.
+            # Reactivating an existing incremental version is safe before the
+            # query because the version is unchanged. For streams without a
+            # stored version, sync_records() waits until a record is available
+            # (or an empty query completes) before activating a new version.
             #
             # Full-table streams (no replication_key) must NOT activate a
             # version here, before sync_stream() has run: whether the stream
@@ -420,13 +422,13 @@ def do_sync(sf, catalog, state):
             # records under it -- would tell version-aware targets to make
             # that empty version current, discarding any existing data for
             # the stream. sync_records() (sync.py) already defers writing
-            # the initial ACTIVATE_VERSION until its first record, and
+            # a new full-table ACTIVATE_VERSION until its first record, and
             # always activates after successful completion, including an
-            # empty result. No version is activated if the query fails before
-            # its first record.
-            if replication_key:
+            # empty result. No new version is activated if the query fails
+            # before its first record.
+            if replication_key and get_existing_stream_version(state, stream_name) is not None:
                 singer.write_message(activate_version_message)
-                set_stream_version(catalog_entry, state, stream_version)
+                state = set_stream_version(catalog_entry, state, stream_version)
 
             counter = sync_stream(sf, catalog_entry, state)
             LOGGER.info("%s: Completed sync (%s rows)", stream_name, counter.value)

@@ -107,6 +107,33 @@ class TestNullBookmarkTesting(unittest.TestCase):
                          ["RECORD"])
         self.assertTrue(state["completed_full_table_syncs"]["Account"])
 
+    def test_legacy_full_table_state_defers_activation_after_interrupted_upgrade(self):
+        catalog_entry = {
+            "stream": "Account",
+            "tap_stream_id": "Account",
+            "schema": {"type": "object", "properties": {}},
+            "metadata": [{"breadcrumb": [], "metadata": {"replication-method": "FULL_TABLE"}}],
+        }
+        state = build_state(
+            {"bookmarks": {"Account": {}}, "versions": {}},
+            {"streams": [catalog_entry]},
+        )
+        self.assertTrue(state["completed_full_table_syncs"]["Account"])
+
+        def partial_query(_catalog, _state):
+            yield {}
+            raise RuntimeError("query failed after upgrade")
+
+        sf = Salesforce(default_start_date='2019-02-04T12:15:00Z', api_type="BULK")
+        sf.pk_chunking = False
+        sf.query = mock.Mock(side_effect=partial_query)
+        with mock.patch('singer.write_message') as write_message:
+            with self.assertRaisesRegex(RuntimeError, "query failed after upgrade"):
+                sync_records(sf, catalog_entry, state, metrics.record_counter('Account'))
+
+        self.assertEqual([call.args[0].asdict()["type"] for call in write_message.call_args_list],
+                         ["RECORD"])
+
     def test_switch_to_full_table_clears_completed_sync_marker(self):
         catalog_entry = {
             "stream": "Account",
