@@ -417,6 +417,137 @@ class TestBulkPrefetch(unittest.TestCase):
                 sf.close()
         self.assertEqual(server.created, ['S0'])  # the foreground did not create another job
 
+    def test_snapshot_is_atomic_with_the_transitions_of_the_worker(self):
+        """The race of the review: the taking thread read the ids, the worker then added the batch
+        and finished, and the taking thread read "not running" - so it saw "finished without a
+        batch" and submitted the export again. Forced here: the reader is paused each time it
+        releases the lock, and the worker adds the batch and finishes during that pause. A
+        snapshot made of two separate reads would see (no ids, not running); an atomic one sees
+        the state of the moment it was taken."""
+        # pylint: disable=protected-access
+        submissions = bulk_prefetch._Submissions()
+        submissions.start('S0')
+        released_by_reader = threading.Event()
+
+        class PauseAfterRelease:
+            def __init__(self):
+                self._lock = threading.Lock()
+
+            def __enter__(self):
+                self._lock.acquire()
+                return self
+
+            def __exit__(self, *_):
+                self._lock.release()
+                if threading.current_thread().name == 'reader':
+                    released_by_reader.set()
+                    time.sleep(0.4)  # the worker runs here
+
+        submissions._lock = PauseAfterRelease()
+        views = []
+        reader = threading.Thread(target=lambda: views.append(submissions.snapshot('S0')),
+                                  name='reader')
+        reader.start()
+        self.assertTrue(released_by_reader.wait(5))
+        submissions.batch_added('S0', 'job', 'batch')  # the worker, while the reader is paused
+        submissions.finish('S0')
+        reader.join(5)
+
+        self.assertEqual(views, [(None, True)])  # the state of the moment of the snapshot
+        self.assertEqual(submissions.snapshot('S0'), (('job', 'batch'), False))
+    def test_state_machine_of_a_submission(self):
+        # pylint: disable=protected-access
+        submissions = bulk_prefetch._Submissions()
+        self.assertEqual(submissions.snapshot('S0'), (None, False))  # never started
+        submissions.start('S0')
+        self.assertEqual(submissions.snapshot('S0'), (None, True))  # running, outcome unknown
+        submissions.batch_added('S0', 'job', 'batch')
+        self.assertEqual(submissions.snapshot('S0'), (('job', 'batch'), True))  # ids are forgotten
+        self.assertEqual(submissions.snapshot('S0'), (None, True))
+        submissions.finish('S0')
+        self.assertEqual(submissions.snapshot('S0'), (None, False))  # finished without a batch
+
+    def test_take_takes_one_consistent_view_when_the_worker_finishes_during_it(self):
+        """The interleaving of the review, forced: the worker completes its submission (batch
+        added, finished) right after take() has looked at the ids. take() must not return None."""
+        # pylint: disable=protected-access
+        server = FakeBulkServer()
+        release = threading.Event()
+        batch_requested = threading.Event()
+
+        def add_batch_blocked(catalog_entry, job_id, start_date, **_):
+            batch_requested.set()
+            release.wait(10)
+            return server.add_batch(catalog_entry, job_id, start_date)
+
+        patches = bulk_patches(server)
+        patches[2] = mock.patch('tap_salesforce.salesforce.Bulk._add_batch',
+                                side_effect=add_batch_blocked)
+        sf = Salesforce(default_start_date='2020-01-01T00:00:00Z', api_type='BULK',
+                        bulk_prefetch_streams=1)
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            stack.enter_context(mock.patch.object(bulk_prefetch, 'MAX_PREFETCH_WAIT_SECONDS', 0))
+            stack.enter_context(mock.patch.object(bulk_prefetch, 'TAKE_GRACE_SECONDS', 0.3))
+            try:
+                sf.prefetch_bulk_jobs(self.streams[:1], {})
+                self.assertTrue(batch_requested.wait(5))
+                submissions = sf.bulk_prefetcher._submissions
+                real_snapshot = submissions.snapshot
+
+                def snapshot_then_worker_finishes(stream):
+                    # whatever take() reads, the worker finishes right after the read
+                    view = real_snapshot(stream)
+                    release.set()
+                    for _ in range(100):  # wait until the worker has finished (bounded)
+                        if real_snapshot.__self__._running.isdisjoint({stream}):
+                            break
+                        time.sleep(0.01)
+                    return view
+
+                with mock.patch.object(submissions, 'snapshot', snapshot_then_worker_finishes):
+                    try:
+                        outcome = sf.take_prefetched_bulk_job('S0')
+                    except TapSalesforceException:
+                        outcome = 'raised'
+            finally:
+                release.set()
+                sf.close()
+        self.assertIsNotNone(outcome)  # never None: that would submit the export again
+        self.assertEqual(server.created, ['S0'])
+
+    def test_quota_error_of_the_prefetch_is_not_swallowed(self):
+        """The foreground check passed, the prefetch check (made later or concurrently) found the
+        quota exceeded: the stream must stop, not submit a job without another check."""
+        server = FakeBulkServer()
+        quota_calls = []
+
+        def quota_check():
+            quota_calls.append(threading.current_thread().name)
+            if threading.current_thread().name == 'bulk-prefetch-http':
+                raise TapSalesforceQuotaExceededException('quota used up')
+
+        patches = bulk_patches(server)
+        patches[0] = mock.patch('tap_salesforce.salesforce.Bulk.check_bulk_quota_usage',
+                                side_effect=quota_check)
+        sf = Salesforce(default_start_date='2020-01-01T00:00:00Z', api_type='BULK',
+                        bulk_prefetch_streams=1)
+        out = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            stack.enter_context(contextlib.redirect_stdout(out))
+            try:
+                # sync_stream re-raises every error as a plain Exception
+                with self.assertRaisesRegex(Exception, 'quota used up'):
+                    do_sync(sf, {'streams': self.streams[:1]}, {})
+            finally:
+                sf.close()
+        self.assertIn('MainThread', quota_calls)  # the foreground check did pass
+        self.assertEqual(server.created, [])  # and no job was submitted afterwards
+        self.assertEqual(out.getvalue().count('"type": "RECORD"'), 0)
+
     def test_job_is_closed_when_submitting_it_fails(self):
         # pylint: disable=protected-access
         client = Bulk(Salesforce(default_start_date='2020-01-01T00:00:00Z', api_type='BULK'))

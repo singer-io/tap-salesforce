@@ -29,7 +29,7 @@ import singer.utils as singer_utils
 
 from tap_salesforce.salesforce import bulk
 from tap_salesforce.salesforce.exceptions import (
-    TapSalesforceException, TapSalesforcePrefetchStopped)
+    TapSalesforceException, TapSalesforcePrefetchStopped, TapSalesforceQuotaExceededException)
 
 LOGGER = singer.get_logger()
 # How long close() waits for the event loop and for the requests admitted before it.
@@ -120,6 +120,37 @@ class GatedAdapter(requests.adapters.HTTPAdapter):
         with gate.request():
             return super().send(request, **kwargs)
 
+class _Submissions:
+    """What is known about the submission of each stream's job.
+
+    Written by the worker thread that submits and read by the thread that takes the result. One
+    lock covers every transition and every read, so a reader always sees a consistent state: for
+    a submission whose batch was added it sees the ids or "still running", never "finished and no
+    ids" (which would make it submit the export a second time)."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._running = set()  # submit_query_job has not returned yet: the outcome is unknown
+        self._ids = {}  # stream -> (job_id, batch_id), known once the batch was added
+
+    def start(self, stream):
+        with self._lock:
+            self._running.add(stream)
+            self._ids.pop(stream, None)
+
+    def batch_added(self, stream, job_id, batch_id):
+        with self._lock:
+            self._ids[stream] = (job_id, batch_id)
+
+    def finish(self, stream):
+        with self._lock:
+            self._running.discard(stream)
+
+    def snapshot(self, stream):
+        """Return (ids or None, still_running), read together, and forget the ids."""
+        with self._lock:
+            return self._ids.pop(stream, None), stream in self._running
+
 class BulkPrefetcher: # pylint: disable=too-many-instance-attributes
     """Submits Bulk jobs for upcoming streams and waits for them to be built by Salesforce
     while the current stream is being read.
@@ -136,8 +167,7 @@ class BulkPrefetcher: # pylint: disable=too-many-instance-attributes
         self.bulk = bulk_client
         self._futures = {}
         self._submitted_at = {}
-        self._submitted_jobs = {}  # stream -> (job_id, batch_id), known once the batch was added
-        self._submitting = set()  # streams whose submit_query_job is still running (outcome unknown)
+        self._submissions = _Submissions()
         self._gate = RequestGate()
         self._loop = None
         self._stop = None
@@ -202,26 +232,34 @@ class BulkPrefetcher: # pylint: disable=too-many-instance-attributes
         batch is built.
 
         A job must never be submitted twice for one stream, so what happens after a failure
-        depends on what is known about the submission:
+        depends on what is known about the submission (read atomically, see _Submissions):
         * its batch was added (also if closing the job failed, or only the wait failed): the
           export exists, it is returned with batch_status None and the caller polls it;
         * its submission was still running when the wait ended: the outcome is unknown, so
           TapSalesforceException is raised instead of risking a second export;
         * nothing was submitted (the failure came before, or the batch could not be added): return
-          None and the caller submits the job itself."""
+          None and the caller submits the job itself.
+
+        A quota error is never swallowed: the tap has observed a breach and must stop, as the
+        serial path does."""
         future = self._futures.pop(stream, None)
         if future is None:
             return None
         try:
             result = future.result(timeout=MAX_PREFETCH_WAIT_SECONDS + TAKE_GRACE_SECONDS)
+        except TapSalesforceQuotaExceededException:
+            future.cancel()
+            self._submissions.snapshot(stream)
+            self._submitted_at.pop(stream, None)
+            raise
         except Exception as ex: # pylint: disable=broad-except
             future.cancel()
-            submitted = self._submitted_jobs.pop(stream, None)
+            submitted, running = self._submissions.snapshot(stream)
             if submitted is not None:
                 LOGGER.warning("%s: waiting for the prefetched Bulk job %s failed (%s), polling "
                                "it directly", stream, submitted[0], ex)
                 return submitted + (None,)
-            if stream in self._submitting:
+            if running:
                 raise TapSalesforceException(
                     "{}: the prefetched Bulk job is still being submitted ({}); not submitting a "
                     "second one while the outcome is unknown".format(stream, ex)) from ex
@@ -229,9 +267,8 @@ class BulkPrefetcher: # pylint: disable=too-many-instance-attributes
             LOGGER.warning("%s: Bulk job prefetch failed (%s), submitting the job again",
                            stream, ex)
             return None
-        self._submitted_jobs.pop(stream, None)
+        self._submissions.snapshot(stream)
         return result
-
     def submitted_at(self, stream):
         """Return the time taken before the Bulk job of a prefetched stream was submitted, or
         None. The job's result is a snapshot of that moment: records that changed after it are
@@ -242,19 +279,25 @@ class BulkPrefetcher: # pylint: disable=too-many-instance-attributes
         """Runs on a worker thread. The stream counts as "being submitted" until this returns,
         also when the awaiting task was cancelled meanwhile: only then is the outcome known."""
         def batch_added(job_id, batch_id):
-            self._submitted_jobs[stream] = (job_id, batch_id)
+            self._submissions.batch_added(stream, job_id, batch_id)
 
-        self._submitting.add(stream)
         try:
             return self.bulk.submit_query_job(catalog_entry, start_date, batch_added)
         finally:
-            self._submitting.discard(stream)
-
+            self._submissions.finish(stream)
     async def _submit_and_poll(self, catalog_entry, start_date):
         stream = catalog_entry['stream']
         self._submitted_at[stream] = singer_utils.now()
         await self._run_blocking(self.bulk.check_bulk_quota_usage)
-        job_id, batch_id = await self._run_blocking(self._submit, stream, catalog_entry, start_date)
+        # Registered before the worker starts, so there is no moment in which the submission has
+        # begun but take() cannot see it. No await in between: the task cannot be cancelled here.
+        self._submissions.start(stream)
+        try:
+            submission = self._run_blocking(self._submit, stream, catalog_entry, start_date)
+        except BaseException:
+            self._submissions.finish(stream)
+            raise
+        job_id, batch_id = await submission
 
         deadline = time.monotonic() + MAX_PREFETCH_WAIT_SECONDS
         batch_status = await self._run_blocking(self.bulk._get_batch, job_id, batch_id)
