@@ -3,6 +3,7 @@ import unittest
 from tap_tester import menagerie, connections, LOGGER
 
 from base import SalesforceBaseTest
+from salesforce_test_utils import get_test_org_sobject_names
 
 
 class DiscoveryTest(SalesforceBaseTest):
@@ -40,13 +41,14 @@ class DiscoveryTest(SalesforceBaseTest):
 
         # verify the tap only discovers the expected streams
         found_catalog_names = {catalog['tap_stream_id'] for catalog in found_catalogs}
-        # These are known omissions from the CI org, unrelated to Bulk discovery.
-        ci_org_omissions = {
+        # Check org capabilities independently of the tap's discovery output.
+        feature_gated_streams = {
             'AssociatedLocationHistory',
             'ExtlClntAppSamplePlcyCnfg',
             'ExtlClntAppSampleSettings',
         }
-        streams_to_test -= ci_org_omissions
+        org_sobject_names = get_test_org_sobject_names(self.get_properties(), self.get_credentials())
+        streams_to_test -= feature_gated_streams - org_sobject_names
 
         # Only these two objects are conditionally excluded by the Bulk probe.
         optional_streams = {

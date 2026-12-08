@@ -6,15 +6,11 @@ Run discovery for as a prerequisite for most tests
 import unittest
 import os
 import math
-import json
-import tempfile
 from datetime import timedelta
 from datetime import datetime as dt
 from tap_tester import connections, menagerie, runner, LOGGER
 from tap_tester.base_suite_tests.base_case import BaseCase
-from tap_salesforce.salesforce import Salesforce
-
-_TEST_ORG_SOBJECT_NAMES = {}
+from salesforce_test_utils import get_test_org_sobject_names
 
 class SFBaseTest(BaseCase):
 
@@ -58,35 +54,6 @@ class SFBaseTest(BaseCase):
         return {'refresh_token': os.getenv('TAP_SALESFORCE_REFRESH_TOKEN'),
                 'client_id': os.getenv('TAP_SALESFORCE_CLIENT_ID'),
                 'client_secret': os.getenv('TAP_SALESFORCE_CLIENT_SECRET')}
-
-    def _get_test_org_sobject_names(self):
-        instance_url = self.get_properties()['instance_url']
-        if instance_url not in _TEST_ORG_SOBJECT_NAMES:
-            credentials = self.get_credentials()
-            properties = self.get_properties()
-            with tempfile.TemporaryDirectory() as temp_dir:
-                config_path = os.path.join(temp_dir, 'config.json')
-                with open(config_path, 'w', encoding='utf-8') as config_file:
-                    json.dump({**credentials, **properties}, config_file)
-                sf = Salesforce(
-                    refresh_token=credentials['refresh_token'],
-                    sf_client_id=credentials['client_id'],
-                    sf_client_secret=credentials['client_secret'],
-                    instance_url=instance_url,
-                    is_sandbox=properties['is_sandbox'],
-                    default_start_date=self.start_date,
-                    api_type=self.salesforce_api,
-                    config_path=config_path)
-                try:
-                    sf.login()
-                    _TEST_ORG_SOBJECT_NAMES[instance_url] = {
-                        sobject['name'] for sobject in sf.describe()['sobjects']
-                    }
-                finally:
-                    if sf.login_timer:
-                        sf.login_timer.cancel()
-
-        return _TEST_ORG_SOBJECT_NAMES[instance_url]
 
     def run_and_verify_check_mode(self, conn_id):
         """
@@ -1190,7 +1157,7 @@ class SFBaseTest(BaseCase):
             'ExtlClntAppSampleSettings',
             'OrgMetricScanResult',
         }
-        org_sobject_names = self._get_test_org_sobject_names()
+        org_sobject_names = get_test_org_sobject_names(self.get_properties(), self.get_credentials())
         streams.difference_update(feature_gated_streams - org_sobject_names)
 
         if self.salesforce_api == 'BULK':

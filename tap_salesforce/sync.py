@@ -80,6 +80,10 @@ def resume_syncing_bulk_query(sf, catalog_entry, job_id, state, counter):
         LOGGER.info("Found stored Job ID that no longer exists, resetting bookmark and removing JobID from state.")
         return counter
 
+    activate_version_message = singer.ActivateVersionMessage(
+        stream=(stream_alias or stream), version=stream_version)
+    activate_version_written = False
+
     # Iterate over the remaining batches, removing them once they are synced
     for batch_id in batch_ids[:]:
         with Transformer(pre_hook=transform_bulk_data_hook) as transformer:
@@ -87,6 +91,11 @@ def resume_syncing_bulk_query(sf, catalog_entry, job_id, state, counter):
                 counter.increment()
                 rec = transformer.transform(rec, schema)
                 rec = fix_record_loosetype(rec, schema)
+                if replication_key and not activate_version_written:
+                    # Empty chunks can be checkpointed before an initial version exists.
+                    state = set_stream_version(catalog_entry, state, stream_version)
+                    singer.write_message(activate_version_message)
+                    activate_version_written = True
                 singer.write_message(
                     singer.RecordMessage(
                         stream=(
@@ -109,6 +118,10 @@ def resume_syncing_bulk_query(sf, catalog_entry, job_id, state, counter):
         LOGGER.info("Finished syncing batch %s. Removing batch from state.", batch_id)
         LOGGER.info("Batches to go: %d", len(batch_ids))
         singer.write_state(state)
+
+    if replication_key and not activate_version_written:
+        state = set_stream_version(catalog_entry, state, stream_version)
+        singer.write_message(activate_version_message)
 
     return counter
 

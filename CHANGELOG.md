@@ -1,6 +1,7 @@
 # Changelog
 
 ## 2.12.0
+  - Activate and persist incremental versions when resuming chunked Bulk jobs, including interruptions after an empty first chunk. Keep discovery checks for feature-gated streams whenever an independent org describe exposes them.
   - Preserve existing full-table versions during state preparation, but clear prior incremental versions when switching to full-table so the new version activates before the first record and after completion. Track completed full-table syncs separately, migrating legacy stream bookmark entries as completed snapshots, so later snapshots activate only after successful completion. [#219](https://github.com/singer-io/tap-salesforce/pull/219)
   - Replace suffix-based prediction of Bulk-API-unsupported objects with a runtime fallback: when Salesforce rejects Bulk job creation for an object with "is not supported by the Bulk API", the tap now falls back to the REST API for that stream instead of excluding it from discovery. [#219](https://github.com/singer-io/tap-salesforce/pull/219)
   - Skip streams only for confirmed org-specific licensing restrictions and only before any records have been processed; the sync logs the skipped stream and continues. New incremental versions are activated only after a record is available (or an empty query completes). Transient `EXTERNAL_OBJECT_EXCEPTION` connectivity failures propagate and fail the sync rather than reporting success with stale data.

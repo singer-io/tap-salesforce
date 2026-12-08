@@ -14,11 +14,13 @@ skip it only before any records have been processed. A partial query must
 fail rather than being reported as a successful stream completion.
 """
 import unittest
+from copy import deepcopy
 from unittest import mock
 
 from tap_salesforce import Salesforce, build_state, do_sync, metrics
 from tap_salesforce.sync import sync_records, sync_stream
 from tap_salesforce.salesforce.exceptions import TapSalesforceStreamUnavailableException
+from tap_salesforce.salesforce.bulk import Bulk
 
 
 def _make_sf(pk_chunking=False):
@@ -308,6 +310,113 @@ class TestSyncStreamSkipsUnavailableStream(unittest.TestCase):
         self.assertEqual(counter.value, 0)
         write_message.assert_called_once()
         self.assertEqual(write_message.call_args.args[0].asdict()["type"], "ACTIVATE_VERSION")
+
+
+class TestChunkedSyncVersionResume(unittest.TestCase):
+    def setUp(self):
+        self.sf = _make_sf()
+        self.entry = {
+            "stream": "Account",
+            "tap_stream_id": "Account",
+            "schema": {"type": "object", "properties": {
+                "SystemModstamp": {"type": "string", "format": "date-time"},
+            }},
+            "metadata": [{"breadcrumb": [], "metadata": {
+                "selected": True,
+                "replication-method": "INCREMENTAL",
+                "replication-key": "SystemModstamp",
+                "table-key-properties": [],
+            }}],
+        }
+        self.catalog = {"streams": [self.entry]}
+
+    def test_interruption_after_empty_first_chunk_retains_resumed_version(self):
+        checkpoints = []
+        record = {"SystemModstamp": "2020-01-02T00:00:00.000000Z"}
+        with mock.patch("csv.field_size_limit"), \
+                mock.patch.object(Bulk, "check_bulk_quota_usage"), \
+                mock.patch.object(Bulk, "_create_job", return_value="original-job"), \
+                mock.patch.object(Bulk, "_add_batch", return_value="original-batch"), \
+                mock.patch.object(Bulk, "_close_job"), \
+                mock.patch.object(Bulk, "_poll_on_batch_status", return_value={
+                    "state": "Failed", "stateMessage": "QUERY_TIMEOUT",
+                }), \
+                mock.patch.object(Bulk, "_bulk_with_window", return_value=[{
+                    "job_id": "chunked-job", "completed": ["empty", "data", "last"],
+                }]), \
+                mock.patch.object(Bulk, "get_batch_results", side_effect=[
+                    iter(()), RuntimeError("interrupted after empty chunk"),
+                ]), \
+                mock.patch("singer.write_schema"), \
+                mock.patch("singer.write_state", side_effect=lambda state: checkpoints.append(deepcopy(state))), \
+                mock.patch("singer.write_message") as write_message:
+            with self.assertRaisesRegex(Exception, "interrupted after empty chunk"):
+                do_sync(self.sf, self.catalog, {})
+            write_message.assert_not_called()
+
+        checkpoint = checkpoints[-1]
+        self.assertEqual(checkpoint["bookmarks"]["Account"]["BatchIDs"], ["data", "last"])
+        self.assertNotIn("Account", checkpoint.get("versions", {}))
+        state = build_state(checkpoint, self.catalog)
+
+        checkpoints.clear()
+        with mock.patch("csv.field_size_limit"), \
+                mock.patch.object(Bulk, "job_exists", return_value=True), \
+                mock.patch.object(Bulk, "get_batch_results", side_effect=[
+                    iter([record]), RuntimeError("interrupted after data chunk"),
+                ]), \
+                mock.patch("tap_salesforce.sync.time.time", return_value=100), \
+                mock.patch("singer.write_schema"), \
+                mock.patch("singer.write_state", side_effect=lambda state: checkpoints.append(deepcopy(state))), \
+                mock.patch("singer.write_message") as write_message:
+            with self.assertRaisesRegex(RuntimeError, "interrupted after data chunk"):
+                do_sync(self.sf, self.catalog, state)
+
+        messages = [call.args[0].asdict() for call in write_message.call_args_list]
+        self.assertEqual([message["type"] for message in messages], ["ACTIVATE_VERSION", "RECORD"])
+        version = messages[0]["version"]
+        self.assertEqual(messages[1]["version"], version)
+        checkpoint = checkpoints[-1]
+        self.assertEqual(checkpoint["versions"]["Account"], version)
+        self.assertEqual(checkpoint["bookmarks"]["Account"]["BatchIDs"], ["last"])
+        self.assertEqual(checkpoint["bookmarks"]["Account"]["JobHighestBookmarkSeen"],
+                         "2020-01-02T00:00:00.000000Z")
+
+        state = build_state(checkpoint, self.catalog)
+        with mock.patch("csv.field_size_limit"), \
+                mock.patch.object(Bulk, "job_exists", return_value=True), \
+                mock.patch.object(Bulk, "get_batch_results", return_value=iter(())), \
+                mock.patch("tap_salesforce.sync.time.time", return_value=200), \
+                mock.patch("singer.write_schema"), mock.patch("singer.write_state"), \
+                mock.patch("singer.write_message") as write_message:
+            do_sync(self.sf, self.catalog, state)
+            self.sf.query = mock.Mock(return_value=iter([record]))
+            do_sync(self.sf, self.catalog, state)
+
+        self.assertEqual(state["versions"]["Account"], version)
+        self.assertEqual(state["bookmarks"]["Account"]["SystemModstamp"],
+                         record["SystemModstamp"])
+        self.assertTrue(all(call.args[0].asdict()["version"] == version
+                            for call in write_message.call_args_list))
+
+    def test_empty_resume_activates_and_saves_initial_version(self):
+        for job_exists in (True, False):
+            with self.subTest(job_exists=job_exists):
+                state = {"bookmarks": {"Account": {"JobID": "job", "BatchIDs": ["empty"]}}}
+                with mock.patch("csv.field_size_limit"), \
+                        mock.patch.object(Bulk, "job_exists", return_value=job_exists), \
+                        mock.patch.object(Bulk, "get_batch_results", return_value=iter(())), \
+                        mock.patch("singer.write_schema"), mock.patch("singer.write_state"), \
+                        mock.patch("singer.write_message") as write_message:
+                    do_sync(self.sf, self.catalog, state)
+
+                if job_exists:
+                    messages = [call.args[0].asdict() for call in write_message.call_args_list]
+                    self.assertEqual([message["type"] for message in messages], ["ACTIVATE_VERSION"])
+                    self.assertEqual(state["versions"]["Account"], messages[0]["version"])
+                else:
+                    write_message.assert_not_called()
+                    self.assertNotIn("Account", state.get("versions", {}))
 
 
 if __name__ == "__main__":
