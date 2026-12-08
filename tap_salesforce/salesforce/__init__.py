@@ -286,7 +286,7 @@ class Salesforce():
             streams_ahead = int(value)
         if streams_ahead is None or not 0 <= streams_ahead <= MAX_BULK_PREFETCH_STREAMS:
             raise TapSalesforceException(
-                "bulk_prefetch_streams must be an integer between 0 and {}, was: {}".format(
+                "bulk_prefetch_streams must be a whole number between 0 and {}, was: {}".format(
                     MAX_BULK_PREFETCH_STREAMS, value))
         return streams_ahead
 

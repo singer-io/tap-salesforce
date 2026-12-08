@@ -24,6 +24,13 @@ BUILD_SECONDS = 0.3
 READ_SECONDS = 0.3
 
 
+def wait_until(condition, timeout=10):
+    deadline = time.monotonic() + timeout
+    while not condition() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert condition(), 'condition not met within {} s'.format(timeout)
+
+
 def make_entry(name, selected=True, replication_key=None):
     properties = {'Id': {'type': 'string'}}
     top_level = {'selected': selected, 'table-key-properties': ['Id']}
@@ -197,7 +204,8 @@ class TestBulkPrefetch(unittest.TestCase):
             try:
                 sf.prefetch_bulk_jobs(self.streams, {})
                 sf.prefetch_bulk_jobs(self.streams, {})  # asking again does not resubmit
-                time.sleep(0.2)
+                wait_until(lambda: len(server.created) >= 3)
+                time.sleep(0.2)  # long enough for an unwanted fourth job to show up
                 self.assertCountEqual(server.created, ['S0', 'S1', 'S2'])
             finally:
                 sf.close()
@@ -254,7 +262,7 @@ class TestBulkPrefetch(unittest.TestCase):
                 sf.close()
         self.assertEqual(server.created, [])
 
-    def test_close_is_idempotent_and_drops_unused_jobs(self):
+    def test_close_is_idempotent_and_stops_the_loop_thread(self):
         server = FakeBulkServer()
         sf = Salesforce(default_start_date='2020-01-01T00:00:00Z', api_type='BULK',
                         bulk_prefetch_streams=1)
@@ -295,9 +303,9 @@ class TestBulkPrefetch(unittest.TestCase):
         for stream in ('S0', 'S1'):
             bookmark = singer_utils.strptime_with_tz(bookmarks[stream]['SystemModstamp'])
             self.assertLessEqual(bookmark, server.created_wall_time[stream], msg=stream)
-        # S1 was consumed READ_SECONDS or more after it was submitted
-        self.assertGreaterEqual(
-            server.events.index(('read_start', 'S1')), server.events.index(('create', 'S1')) + 1)
+        # S1 was submitted while S0 was still being read, so it was consumed well after its snapshot
+        self.assertLess(
+            server.events.index(('create', 'S1')), server.events.index(('read_end', 'S0')))
 
     def test_record_changed_while_an_earlier_stream_is_read_is_found_by_the_next_sync(self):
         """End to end: S1's export is empty (snapshot at submission), a record of S1 changes while
@@ -713,16 +721,22 @@ class TestBulkPrefetch(unittest.TestCase):
 
         sf.session.get.side_effect = fail_while_closing
 
+        raised = []
+
         def request_on_worker_thread():
             bulk_prefetch._worker_state.gate = gate
-            with self.assertRaises(requests.exceptions.ConnectionError):
+            try:
                 sf._make_request('GET', 'https://example.invalid/limits')
+            except Exception as exception:  # pylint: disable=broad-except
+                raised.append(exception)
 
         worker = threading.Thread(target=request_on_worker_thread)
         worker.start()
         worker.join(10)
 
         self.assertFalse(worker.is_alive())
+        self.assertEqual([type(exception) for exception in raised],
+                         [requests.exceptions.ConnectionError])
         self.assertEqual(sf.session.get.call_count, 1)
 
     def test_a_retry_that_was_waiting_in_backoff_sends_no_request_after_shutdown(self):
@@ -735,10 +749,14 @@ class TestBulkPrefetch(unittest.TestCase):
         def backoff_pause(_seconds):
             gate.close()  # the prefetcher closes while the retry is waiting
 
+        raised = []
+
         def request_on_worker_thread():
             bulk_prefetch._worker_state.gate = gate
-            with self.assertRaises(TapSalesforcePrefetchStopped):
+            try:
                 sf._make_request('GET', 'https://example.invalid/limits')
+            except Exception as exception:  # pylint: disable=broad-except
+                raised.append(exception)
 
         with mock.patch.object(backoff._sync.time, 'sleep', side_effect=backoff_pause):
             worker = threading.Thread(target=request_on_worker_thread)
@@ -746,11 +764,12 @@ class TestBulkPrefetch(unittest.TestCase):
             worker.join(10)
 
         self.assertFalse(worker.is_alive())
+        self.assertEqual([type(exception) for exception in raised], [TapSalesforcePrefetchStopped])
         self.assertEqual(sf.session.get.call_count, 1)
 
-    def test_no_request_is_started_after_close(self):
+    def test_steps_after_job_creation_are_refused_once_closed(self):
         """A job creation that finishes after close() returns must not be followed by the batch
-        and close-job requests."""
+        and close-job requests (they are new requests, and the gate is closed)."""
         # pylint: disable=protected-access
         sf = Salesforce(default_start_date='2020-01-01T00:00:00Z', api_type='BULK',
                         bulk_prefetch_streams=1)
@@ -840,9 +859,11 @@ class TestBulkPrefetch(unittest.TestCase):
         self.assertIsNone(prefetcher.submitted_at('S0'))
         prefetcher.close()
 
-    def test_no_request_is_sent_after_close_returns_under_load(self):
-        """Many prefetches polling while close() is called at an arbitrary moment: once close()
-        has returned, the number of requests that reached the connection no longer changes."""
+    def test_close_drains_the_requests_in_flight_under_load(self):
+        """Many prefetches polling while close() is called at an arbitrary moment. close() waits
+        for the requests it had admitted (they end within SHUTDOWN_TIMEOUT here), so afterwards
+        the number of requests that reached the connection no longer changes. This is a
+        consequence of the drain, not a promise that nothing is sent after close()."""
         # pylint: disable=protected-access
         sent = []
         response = requests.Response()
@@ -866,7 +887,7 @@ class TestBulkPrefetch(unittest.TestCase):
                 mock.patch('tap_salesforce.salesforce.Bulk._add_batch', return_value='batch'), \
                 mock.patch('tap_salesforce.salesforce.Bulk._close_job'):
             sf.prefetch_bulk_jobs(entries, {})
-            time.sleep(0.3)
+            wait_until(lambda: len(sent) > 0)
             sf.close()
             sent_when_closed = len(sent)
             time.sleep(0.5)

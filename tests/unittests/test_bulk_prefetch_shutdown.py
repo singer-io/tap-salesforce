@@ -210,13 +210,15 @@ class TestPrefetcherShutdown(unittest.TestCase):
         bulk_client = RequestingBulk(sf)
 
         def transport(*_, **__):
+            in_flight.set()
             time.sleep(0.4)
             return ok_response()
 
+        in_flight = threading.Event()
         prefetcher = bulk_prefetch.BulkPrefetcher(bulk_client)
         with mock.patch.object(requests.adapters.HTTPAdapter, 'send', side_effect=transport):
             prefetcher.prefetch(make_entry('S0'), '2020-01-01T00:00:00Z')
-            time.sleep(0.15)  # the quota request is in flight
+            self.assertTrue(in_flight.wait(10))  # the quota request is in flight
             with mock.patch.object(bulk_prefetch, 'LOGGER') as logger:
                 prefetcher.close()
             self.assertFalse([call for call in logger.warning.call_args_list
@@ -237,12 +239,16 @@ class TestPrefetcherShutdown(unittest.TestCase):
     def test_a_blocked_request_does_not_keep_the_process_alive(self):
         in_flight_seconds = 20
         script = textwrap.dedent('''
+            import threading
             import time
             import requests.adapters
             from tap_salesforce import Salesforce
             from tap_salesforce.salesforce.bulk_prefetch import BulkPrefetcher
 
+            in_flight = threading.Event()
+
             def blocked_send(self, request, **kwargs):
+                in_flight.set()
                 time.sleep({seconds})
 
             requests.adapters.HTTPAdapter.send = blocked_send
@@ -256,7 +262,7 @@ class TestPrefetcherShutdown(unittest.TestCase):
 
             prefetcher = BulkPrefetcher(Bulk())
             prefetcher.prefetch({{'stream': 'S0'}}, '2020-01-01T00:00:00Z')
-            time.sleep(0.5)  # let the worker start its request
+            assert in_flight.wait(10)  # the worker is inside its request
             started = time.monotonic()
             prefetcher.close()
             print('close_seconds=%.2f' % (time.monotonic() - started), flush=True)

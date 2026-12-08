@@ -17,7 +17,7 @@ Shutdown contract (what close() guarantees, and what it cannot):
 
 Do not try to tighten this into "no request is sent after close()": that cannot be guaranteed
 without holding a lock for the whole request, and it has been the source of repeated review
-findings. tests/unittests/test_bulk_prefetch.py tests the contract above.
+findings. tests/unittests/test_bulk_prefetch_shutdown.py tests the contract above.
 """
 import asyncio
 import contextlib

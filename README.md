@@ -66,7 +66,7 @@ The `api_type` is used to switch the behavior of the tap between using Salesforc
 
 The `lookback_window` (in seconds) subtracts the desired amount of seconds from the bookmark to sync past data. Recommended value: 10 seconds.
 
-The optional `bulk_prefetch_streams` (integer `0`-`10`, default `3`, `BULK` only) makes the tap submit the Bulk jobs of the next N streams while the current stream is being read, so the wait for Salesforce to build each export overlaps with reading. Set it to `0` to run one Bulk job at a time.
+The optional `bulk_prefetch_streams` (whole number `0`-`10`, default `3`, `BULK` only; a numeric string such as `"3"` is accepted) makes the tap submit the Bulk jobs of the next N streams while the current stream is being read, so the wait for Salesforce to build each export overlaps with reading. Set it to `0` to run one Bulk job at a time.
 
 - Streams are still read and written one at a time in catalog order, with the same output, state and number of Bulk jobs.
 - Up to N+1 Bulk queries run at the same time (4 by default), so lower the value if the org runs other Bulk workloads.
