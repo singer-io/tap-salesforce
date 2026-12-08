@@ -261,6 +261,8 @@ class Salesforce():
         self.rest_requests_attempted = 0
         self._request_count_lock = threading.Lock()
         self.jobs_completed = 0
+        self.jobs_submitted = 0 # jobs this run has started, also those not read yet (look-ahead)
+        self._jobs_lock = threading.Lock()
         self.login_timer = None
         self.data_url = "{}/services/data/v{}.0/{}"
         self.pk_chunking = False
@@ -298,6 +300,16 @@ class Salesforce():
             self.bulk_prefetcher = BulkPrefetcher(Bulk(self))
         for catalog_entry in itertools.islice(catalog_entries, self.bulk_prefetch_streams + 1):
             self.bulk_prefetcher.prefetch(catalog_entry, self.get_start_date(state, catalog_entry))
+
+    def reserve_job(self):
+        """Count a Bulk job this run is about to start (see check_bulk_quota_usage)."""
+        with self._jobs_lock:
+            self.jobs_submitted += 1
+
+    def release_job(self):
+        """Take back a reserve_job() whose job was never created."""
+        with self._jobs_lock:
+            self.jobs_submitted = max(0, self.jobs_submitted - 1)
 
     def take_prefetched_bulk_job(self, stream):
         return self.bulk_prefetcher.take(stream) if self.bulk_prefetcher else None

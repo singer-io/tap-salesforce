@@ -70,7 +70,7 @@ The optional `bulk_prefetch_streams` (integer `0`-`10`, default `3`, `BULK` only
 
 - Streams are still read and written one at a time in catalog order, with the same output, state and number of Bulk jobs.
 - Up to N+1 Bulk queries run at the same time (4 by default), so lower the value if the org runs other Bulk workloads.
-- `quota_percent_per_run` counts finished jobs only, so it can be overshot by up to N jobs.
+- `quota_percent_per_run` also counts the jobs the look-ahead has already started, so it stops submitting at the limit like the serial path.
 
 ## Run Discovery
 

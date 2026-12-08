@@ -29,7 +29,8 @@ import singer.utils as singer_utils
 
 from tap_salesforce.salesforce import bulk
 from tap_salesforce.salesforce.exceptions import (
-    TapSalesforceException, TapSalesforcePrefetchStopped, TapSalesforceQuotaExceededException)
+    TapSalesforceException, TapSalesforcePrefetchStopped, TapSalesforceQuotaExceededException,
+    TapSalesforceSubmissionUnknown)
 
 LOGGER = singer.get_logger()
 # How long close() waits for the event loop and for the requests admitted before it.
@@ -169,6 +170,8 @@ class BulkPrefetcher: # pylint: disable=too-many-instance-attributes
         self._submitted_at = {}
         self._submissions = _Submissions()
         self._gate = RequestGate()
+        self._quota_lock = threading.Lock()
+        self._reserved = set()  # streams holding a job reservation made by their prefetch
         self._loop = None
         self._stop = None
         self._closed = False
@@ -241,13 +244,13 @@ class BulkPrefetcher: # pylint: disable=too-many-instance-attributes
           None and the caller submits the job itself.
 
         A quota error is never swallowed: the tap has observed a breach and must stop, as the
-        serial path does."""
+        serial path does. Neither is a submission whose outcome is unknown (the batch may exist)."""
         future = self._futures.pop(stream, None)
         if future is None:
             return None
         try:
             result = future.result(timeout=MAX_PREFETCH_WAIT_SECONDS + TAKE_GRACE_SECONDS)
-        except TapSalesforceQuotaExceededException:
+        except (TapSalesforceQuotaExceededException, TapSalesforceSubmissionUnknown):
             future.cancel()
             self._submissions.snapshot(stream)
             self._submitted_at.pop(stream, None)
@@ -264,16 +267,35 @@ class BulkPrefetcher: # pylint: disable=too-many-instance-attributes
                     "{}: the prefetched Bulk job is still being submitted ({}); not submitting a "
                     "second one while the outcome is unknown".format(stream, ex)) from ex
             self._submitted_at.pop(stream, None)
+            self._release_reservation(stream) # the stream reserves its own job when it submits
             LOGGER.warning("%s: Bulk job prefetch failed (%s), submitting the job again",
                            stream, ex)
             return None
         self._submissions.snapshot(stream)
+        self._reserved.discard(stream) # the job exists, its reservation stays counted
         return result
+    def _release_reservation(self, stream):
+        try:
+            self._reserved.remove(stream) # atomic: only one caller gets to release it
+        except KeyError:
+            return
+        self.bulk.sf.release_job()
+
     def submitted_at(self, stream):
         """Return the time taken before the Bulk job of a prefetched stream was submitted, or
         None. The job's result is a snapshot of that moment: records that changed after it are
         not in it, so a bookmark must not move past it."""
         return self._submitted_at.pop(stream, None)
+
+    def _check_quota_and_reserve(self, stream):
+        """Runs on a worker thread. Check against the jobs this run has started, not only the ones
+        read to the end, and count this one in the same step, so concurrent prefetches cannot all
+        pass the check before any of them is counted."""
+        sf = self.bulk.sf
+        with self._quota_lock:
+            self.bulk.check_bulk_quota_usage(sf.jobs_submitted)
+            sf.reserve_job()
+            self._reserved.add(stream)
 
     def _submit(self, stream, catalog_entry, start_date):
         """Runs on a worker thread. The stream counts as "being submitted" until this returns,
@@ -288,7 +310,7 @@ class BulkPrefetcher: # pylint: disable=too-many-instance-attributes
     async def _submit_and_poll(self, catalog_entry, start_date):
         stream = catalog_entry['stream']
         self._submitted_at[stream] = singer_utils.now()
-        await self._run_blocking(self.bulk.check_bulk_quota_usage)
+        await self._run_blocking(self._check_quota_and_reserve, stream)
         # Registered before the worker starts, so there is no moment in which the submission has
         # begun but take() cannot see it. No await in between: the task cannot be cancelled here.
         self._submissions.start(stream)

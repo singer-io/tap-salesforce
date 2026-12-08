@@ -56,7 +56,7 @@ class RequestingBulk:
         self.sf = sf
         self.steps = []
 
-    def check_bulk_quota_usage(self):
+    def check_bulk_quota_usage(self, *_):
         self.steps.append('quota')
         self.sf._make_request('GET', URL)  # pylint: disable=protected-access
 
@@ -249,8 +249,10 @@ class TestPrefetcherShutdown(unittest.TestCase):
             sf = Salesforce(default_start_date='2020-01-01T00:00:00Z', api_type='BULK')
 
             class Bulk:
-                def check_bulk_quota_usage(self):
+                def check_bulk_quota_usage(self, *_):
                     sf._make_request('GET', 'https://example.invalid/limits')
+
+            Bulk.sf = sf
 
             prefetcher = BulkPrefetcher(Bulk())
             prefetcher.prefetch({{'stream': 'S0'}}, '2020-01-01T00:00:00Z')

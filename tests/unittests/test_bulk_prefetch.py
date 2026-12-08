@@ -17,7 +17,8 @@ from tap_salesforce import Salesforce, bulk_jobs_to_prefetch, do_sync
 from tap_salesforce.salesforce.bulk import Bulk
 from tap_salesforce.salesforce import bulk_prefetch
 from tap_salesforce.salesforce.exceptions import (
-    TapSalesforceException, TapSalesforceQuotaExceededException, TapSalesforcePrefetchStopped)
+    TapSalesforceException, TapSalesforceQuotaExceededException, TapSalesforcePrefetchStopped,
+    TapSalesforceSubmissionUnknown)
 
 BUILD_SECONDS = 0.3
 READ_SECONDS = 0.3
@@ -523,7 +524,7 @@ class TestBulkPrefetch(unittest.TestCase):
         server = FakeBulkServer()
         quota_calls = []
 
-        def quota_check():
+        def quota_check(*_):
             quota_calls.append(threading.current_thread().name)
             if threading.current_thread().name == 'bulk-prefetch-http':
                 raise TapSalesforceQuotaExceededException('quota used up')
@@ -553,21 +554,112 @@ class TestBulkPrefetch(unittest.TestCase):
         client = Bulk(Salesforce(default_start_date='2020-01-01T00:00:00Z', api_type='BULK'))
         entry = make_entry('S0')
 
+        rejected = requests.exceptions.HTTPError(response=mock.Mock(status_code=400))
         with mock.patch.object(client, '_create_job', return_value='job1'), \
-                mock.patch.object(client, '_add_batch', side_effect=RuntimeError('no batch')), \
+                mock.patch.object(client, '_add_batch', side_effect=rejected), \
                 mock.patch.object(client, '_close_job') as close_job:
-            with self.assertRaisesRegex(RuntimeError, 'no batch'):
+            with self.assertRaises(requests.exceptions.HTTPError):  # refused: nothing was created
                 client.submit_query_job(entry, '2020-01-01T00:00:00Z')
         close_job.assert_called_once_with('job1')
 
         # a failing cleanup is only logged: the original error is the one raised
         with mock.patch.object(client, '_create_job', return_value='job2'), \
-                mock.patch.object(client, '_add_batch', side_effect=RuntimeError('no batch')), \
+                mock.patch.object(client, '_add_batch',
+                                  side_effect=requests.exceptions.HTTPError(
+                                      response=mock.Mock(status_code=403))), \
                 mock.patch.object(client, '_close_job', side_effect=ValueError('close failed')):
             with self.assertLogs(level='WARNING') as logs, \
-                    self.assertRaisesRegex(RuntimeError, 'no batch'):
+                    self.assertRaises(requests.exceptions.HTTPError):
                 client.submit_query_job(entry, '2020-01-01T00:00:00Z')
         self.assertTrue(any('could not close Bulk job job2' in line for line in logs.output))
+
+    def test_unknown_outcome_of_adding_the_batch_is_not_resubmitted(self):
+        """The answer to adding the batch was lost (connection error, timeout, 5xx, unreadable):
+        the batch may exist, so the prefetch must not let the stream submit a second export. The
+        job is still closed (best effort)."""
+        # pylint: disable=protected-access
+        for error in (requests.exceptions.ConnectionError('reset'), requests.exceptions.Timeout(),
+                      requests.exceptions.HTTPError(response=mock.Mock(status_code=503)),
+                      KeyError('batchInfo')):
+            with self.subTest(error=type(error).__name__):
+                server = FakeBulkServer()
+                patches = bulk_patches(server)
+                patches[2] = mock.patch('tap_salesforce.salesforce.Bulk._add_batch', side_effect=error)
+                sf = Salesforce(default_start_date='2020-01-01T00:00:00Z', api_type='BULK',
+                                bulk_prefetch_streams=1)
+                with contextlib.ExitStack() as stack:
+                    for patch in patches:
+                        stack.enter_context(patch)
+                    try:
+                        sf.prefetch_bulk_jobs(self.streams[:1], {})
+                        with self.assertRaises(TapSalesforceSubmissionUnknown):
+                            sf.take_prefetched_bulk_job('S0')
+                    finally:
+                        sf.close()
+                self.assertEqual(server.created, ['S0'])  # no second job
+                self.assertEqual(server.closed, ['job-S0'])
+
+    def test_failed_prefetch_followed_by_resubmission_counts_the_job_once(self):
+        server = FakeBulkServer()
+        calls = []
+
+        def create_job_failing_once(catalog_entry, pk_chunking=False):
+            calls.append(catalog_entry['stream'])
+            if len(calls) == 1:
+                raise RuntimeError('boom')  # the prefetch fails before any job exists
+            return server.create_job(catalog_entry)
+
+        sf = Salesforce(default_start_date='2020-01-01T00:00:00Z', api_type='BULK',
+                        bulk_prefetch_streams=1)
+        out = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            for patch in bulk_patches(server, create_job_failing_once):
+                stack.enter_context(patch)
+            stack.enter_context(contextlib.redirect_stdout(out))
+            try:
+                do_sync(sf, {'streams': self.streams[:1]}, {})
+            finally:
+                sf.close()
+        self.assertEqual(server.created, ['S0'])
+        self.assertEqual(sf.jobs_submitted, 1)  # not 2: the failed prefetch gave its count back
+
+    def test_unknown_submission_keeps_its_count_and_reports_the_answer(self):
+        # pylint: disable=protected-access
+        client = Bulk(Salesforce(default_start_date='2020-01-01T00:00:00Z', api_type='BULK'))
+        answer = requests.exceptions.HTTPError(
+            response=mock.Mock(status_code=503, text='<error>Server busy</error>'))
+        with mock.patch.object(client, '_create_job', return_value='job1'), \
+                mock.patch.object(client, '_add_batch', side_effect=answer), \
+                mock.patch.object(client, '_close_job'):
+            with self.assertRaisesRegex(TapSalesforceSubmissionUnknown, 'Server busy'):
+                client.submit_query_job(make_entry('S0'), '2020-01-01T00:00:00Z')
+
+    def test_prefetch_does_not_submit_past_the_per_run_quota(self):
+        """quota_percent_per_run counts the jobs this run has started, also those not read yet,
+        so the look-ahead stops submitting at the limit like the serial path does."""
+        server = FakeBulkServer()
+        sf = Salesforce(default_start_date='2020-01-01T00:00:00Z', api_type='BULK',
+                        bulk_prefetch_streams=10, quota_percent_per_run=2)
+        limits = mock.Mock()
+        limits.json.return_value = {'DailyBulkApiBatches': {'Max': 100, 'Remaining': 100}}
+        streams = [make_entry('S{}'.format(i)) for i in range(8)]
+        patches = [p for p in bulk_patches(server)
+                   if 'check_bulk_quota_usage' not in str(p.attribute)]  # use the real check
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            stack.enter_context(mock.patch.object(sf, '_make_request', return_value=limits))
+            stack.enter_context(mock.patch.object(sf, '_get_standard_headers', return_value={}))
+            sf.instance_url = 'https://example.invalid'
+            try:
+                sf.prefetch_bulk_jobs(streams, {})
+                time.sleep(0.5)
+                # max jobs per run = int(2% of 100) = 2; the check refuses when more than 2 were started
+                self.assertEqual(len(server.created), 3)
+                with self.assertRaisesRegex(TapSalesforceQuotaExceededException, 'allotted quota'):
+                    sf.take_prefetched_bulk_job('S3')  # the first stream whose submission was refused
+            finally:
+                sf.close()
 
     def test_job_with_a_batch_is_closed_again_when_closing_it_failed(self):
         # pylint: disable=protected-access
@@ -733,7 +825,9 @@ class TestBulkPrefetch(unittest.TestCase):
 
     def test_take_stops_waiting_for_a_prefetch_that_never_reports_back(self):
         class StuckBulk:
-            def check_bulk_quota_usage(self):
+            sf = Salesforce(default_start_date='2020-01-01T00:00:00Z', api_type='BULK')
+
+            def check_bulk_quota_usage(self, *_):
                 time.sleep(3)
 
         prefetcher = bulk_prefetch.BulkPrefetcher(StuckBulk())

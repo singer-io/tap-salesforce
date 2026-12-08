@@ -14,7 +14,8 @@ import xmltodict
 
 from tap_salesforce.salesforce.rest import API_VERSION
 from tap_salesforce.salesforce.exceptions import (
-    TapSalesforceException, TapSalesforceQuotaExceededException, TapSalesforcePrefetchStopped)
+    TapSalesforceException, TapSalesforceQuotaExceededException, TapSalesforcePrefetchStopped,
+    TapSalesforceSubmissionUnknown, Client406Error)
 
 BATCH_STATUS_POLLING_SLEEP = 20
 BATCH_FINAL_STATES = ['Completed', 'Failed', 'Not Processed']
@@ -73,7 +74,11 @@ class Bulk():
         self.sf.jobs_completed += 1
 
     # pylint: disable=line-too-long
-    def check_bulk_quota_usage(self):
+    def check_bulk_quota_usage(self, jobs_in_run=None):
+        """Stop if the Bulk quota is used up. jobs_in_run is the number of jobs this run has
+        started; it defaults to the jobs read to the end, which is what the serial path counts. The
+        look-ahead passes the jobs it has started so far, so it does not submit past the limit."""
+        jobs_in_run = self.sf.jobs_completed if jobs_in_run is None else jobs_in_run
         endpoint = "limits"
         url = self.sf.data_url.format(self.sf.instance_url, API_VERSION, endpoint)
 
@@ -95,11 +100,11 @@ class Bulk():
                                                            percent_used,
                                                            self.sf.quota_percent_total)
             raise TapSalesforceQuotaExceededException(total_message)
-        elif self.sf.jobs_completed > max_requests_for_run:
+        elif jobs_in_run > max_requests_for_run:
             partial_message = ("This replication job has completed {} Bulk API jobs ({:3.2f}% of " +
                                "total quota). Terminating replication due to allotted " +
-                               "quota of {}% per replication.").format(self.sf.jobs_completed,
-                                                                       (self.sf.jobs_completed / quota_max) * 100,
+                               "quota of {}% per replication.").format(jobs_in_run,
+                                                                       (jobs_in_run / quota_max) * 100,
                                                                        self.sf.quota_percent_per_run)
             raise TapSalesforceQuotaExceededException(partial_message)
 
@@ -121,6 +126,7 @@ class Bulk():
             if batch_status is None: # the prefetch could not wait for the batch, do it here
                 batch_status = self._poll_on_batch_status(job_id, batch_id)
         else:
+            self.sf.reserve_job()
             job_id, batch_id = self.submit_query_job(catalog_entry, start_date)
             batch_status = self._poll_on_batch_status(job_id, batch_id)
 
@@ -180,10 +186,27 @@ class Bulk():
                 LOGGER.warning("%s: the tap is stopping, batch %s was added to Bulk job %s but the "
                                "job was not closed", stream, batch_id, job_id)
             raise
-        except Exception: # pylint: disable=broad-except
+        except Exception as ex: # pylint: disable=broad-except
             self._close_abandoned_job(stream, job_id, batch_id)
+            if batch_id is None and not self._rejected_by_salesforce(ex):
+                answer = getattr(getattr(ex, 'response', None), 'text', None)
+                answer = answer if isinstance(answer, str) else ''
+                raise TapSalesforceSubmissionUnknown(
+                    "{}: adding the batch to Bulk job {} failed and it is not known whether Salesforce "
+                    "created it ({}: {}{})".format(stream, job_id, type(ex).__name__, ex,
+                                                  ', response: ' + answer if answer else '')) from ex
             raise
         return job_id, batch_id
+
+    @staticmethod
+    def _rejected_by_salesforce(error):
+        """True if the error shows that Salesforce answered and refused the request (4xx), so
+        nothing was created. A lost connection, a timeout, a 5xx or an unreadable answer do not."""
+        if isinstance(error, Client406Error):
+            return True
+        response = getattr(error, 'response', None)
+        return (isinstance(error, requests.exceptions.HTTPError) and response is not None
+                and 400 <= response.status_code < 500)
 
     def _close_abandoned_job(self, stream, job_id, batch_id):
         """Best effort: close a job whose submission failed so it is not left open on Salesforce.
