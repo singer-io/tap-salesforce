@@ -101,6 +101,7 @@ def build_state(raw_state, catalog):
             state = singer.set_bookmark(state, tap_stream_id, 'JobHighestBookmarkSeen', current_bookmark)
 
         if replication_method == 'INCREMENTAL':
+            state.get('completed_full_table_syncs', {}).pop(tap_stream_id, None)
             replication_key = catalog_metadata.get((), {}).get('replication-key')
             replication_key_value = singer.get_bookmark(raw_state,
                                                         tap_stream_id,
@@ -110,8 +111,22 @@ def build_state(raw_state, catalog):
             if replication_key_value is not None:
                 state = singer.set_bookmark(
                     state, tap_stream_id, replication_key, replication_key_value)
-        elif replication_method == 'FULL_TABLE' and version is None:
-            state = set_stream_version(catalog_entry, state, version)
+        elif replication_method == 'FULL_TABLE':
+            # A prior incremental bookmark identifies a switch to full-table replication.
+            replication_keys = catalog_metadata.get((), {}).get('valid-replication-keys', [])
+            was_incremental = any(
+                singer.get_bookmark(raw_state, tap_stream_id, key) is not None
+                for key in replication_keys
+            )
+            if version is None or was_incremental:
+                state = set_stream_version(catalog_entry, state, None)
+            if was_incremental:
+                state.get('completed_full_table_syncs', {}).pop(tap_stream_id, None)
+            elif tap_stream_id in raw_state.get('bookmarks', {}):
+                # Legacy full-table states have no completion marker, but a
+                # stream bookmark entry proves that the stream was previously
+                # processed. Treat it as a completed snapshot during upgrade.
+                state.setdefault('completed_full_table_syncs', {})[tap_stream_id] = True
 
     return state
 
@@ -144,6 +159,24 @@ def do_discover(sf):
         o['name'] for o in global_description['sobjects']
         if o['name'] not in blacklisted and not o['name'].endswith("ChangeEvent")
     ]
+
+    # Some objects' Bulk API queries are known to sometimes fail for reasons
+    # tied to the org's own licensing/environment rather than a universal
+    # restriction (see ORG_ENVIRONMENT_DEPENDENT_BULK_OBJECTS). Probe each one
+    # individually so this org's discovery only excludes streams it actually
+    # cannot query, instead of hiding them from every org via a static
+    # blacklist entry.
+    if sf.api_type == tap_salesforce.salesforce.BULK_API_TYPE:
+        org_environment_candidates = [
+            name for name in objects_to_discover
+            if name in tap_salesforce.salesforce.ORG_ENVIRONMENT_DEPENDENT_BULK_OBJECTS
+        ]
+        inaccessible_objects = {
+            name for name in org_environment_candidates
+            if not sf.check_org_environment_object_accessible(name)
+        }
+        if inaccessible_objects:
+            objects_to_discover = [name for name in objects_to_discover if name not in inaccessible_objects]
 
     sf_custom_setting_objects = []
     object_to_tag_references = {}
@@ -374,14 +407,28 @@ def do_sync(sf, catalog, state):
                     bookmark or existing_bookmark) # If job is removed, reset to existing bookmark or None
                 singer.write_state(state)
         else:
-            # Tables with a replication_key or an empty bookmark will emit an
-            # activate_version at the beginning of their sync
-            bookmark_is_empty = state.get('bookmarks', {}).get(
-                catalog_entry['tap_stream_id']) is None
-
-            if replication_key or bookmark_is_empty:
+            # Reactivating an existing incremental version is safe before the
+            # query because the version is unchanged. For streams without a
+            # stored version, sync_records() waits until a record is available
+            # (or an empty query completes) before activating a new version.
+            #
+            # Full-table streams (no replication_key) must NOT activate a
+            # version here, before sync_stream() has run: whether the stream
+            # is actually queryable for this org (see
+            # TapSalesforceStreamUnavailableException) is only knowable once
+            # the query is attempted, and this code runs unconditionally
+            # before that happens. Activating a brand-new version now --
+            # only to have sync_stream() skip the stream and write zero
+            # records under it -- would tell version-aware targets to make
+            # that empty version current, discarding any existing data for
+            # the stream. sync_records() (sync.py) already defers writing
+            # a new full-table ACTIVATE_VERSION until its first record, and
+            # always activates after successful completion, including an
+            # empty result. No new version is activated if the query fails
+            # before its first record.
+            if replication_key and get_existing_stream_version(state, stream_name) is not None:
                 singer.write_message(activate_version_message)
-                set_stream_version(catalog_entry, state, stream_version)
+                state = set_stream_version(catalog_entry, state, stream_version)
 
             counter = sync_stream(sf, catalog_entry, state)
             LOGGER.info("%s: Completed sync (%s rows)", stream_name, counter.value)

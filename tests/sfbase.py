@@ -10,7 +10,7 @@ from datetime import timedelta
 from datetime import datetime as dt
 from tap_tester import connections, menagerie, runner, LOGGER
 from tap_tester.base_suite_tests.base_case import BaseCase
-
+from salesforce_test_utils import get_test_org_sobject_names
 
 class SFBaseTest(BaseCase):
 
@@ -1145,8 +1145,25 @@ class SFBaseTest(BaseCase):
     def expected_stream_names(self):
         """A set of expected stream names"""
         streams = set(self.expected_metadata().keys())
+
         if self.salesforce_api == 'BULK':
-            return streams.difference(self.rest_only_streams())
+            streams = streams.difference(self.rest_only_streams())
+
+        # Determine these feature-gated streams from an independent Salesforce
+        # describe call so a discovery regression cannot hide a missing stream.
+        feature_gated_streams = {
+            'AssociatedLocationHistory',
+            'ExtlClntAppSamplePlcyCnfg',
+            'ExtlClntAppSampleSettings',
+            'OrgMetricScanResult',
+        }
+        org_sobject_names = get_test_org_sobject_names(self.get_properties(), self.get_credentials())
+        streams.difference_update(feature_gated_streams - org_sobject_names)
+
+        if self.salesforce_api == 'BULK':
+            # These are separately gated by the tap's licensing probe.
+            streams.difference_update({'DatacloudCompany', 'ExternalEncryptionRootKey'})
+
         return streams
 
     def set_replication_methods(self, conn_id, catalogs, replication_methods):

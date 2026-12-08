@@ -5,6 +5,7 @@ from singer import Transformer, metadata, metrics
 from singer import SingerSyncError
 from requests.exceptions import RequestException
 from tap_salesforce.salesforce.bulk import Bulk
+from tap_salesforce.salesforce.exceptions import TapSalesforceStreamUnavailableException
 
 LOGGER = singer.get_logger()
 
@@ -79,6 +80,10 @@ def resume_syncing_bulk_query(sf, catalog_entry, job_id, state, counter):
         LOGGER.info("Found stored Job ID that no longer exists, resetting bookmark and removing JobID from state.")
         return counter
 
+    activate_version_message = singer.ActivateVersionMessage(
+        stream=(stream_alias or stream), version=stream_version)
+    activate_version_written = False
+
     # Iterate over the remaining batches, removing them once they are synced
     for batch_id in batch_ids[:]:
         with Transformer(pre_hook=transform_bulk_data_hook) as transformer:
@@ -86,6 +91,11 @@ def resume_syncing_bulk_query(sf, catalog_entry, job_id, state, counter):
                 counter.increment()
                 rec = transformer.transform(rec, schema)
                 rec = fix_record_loosetype(rec, schema)
+                if replication_key and not activate_version_written:
+                    # Empty chunks can be checkpointed before an initial version exists.
+                    state = set_stream_version(catalog_entry, state, stream_version)
+                    singer.write_message(activate_version_message)
+                    activate_version_written = True
                 singer.write_message(
                     singer.RecordMessage(
                         stream=(
@@ -109,6 +119,10 @@ def resume_syncing_bulk_query(sf, catalog_entry, job_id, state, counter):
         LOGGER.info("Batches to go: %d", len(batch_ids))
         singer.write_state(state)
 
+    if replication_key and not activate_version_written:
+        state = set_stream_version(catalog_entry, state, stream_version)
+        singer.write_message(activate_version_message)
+
     return counter
 
 def sync_stream(sf, catalog_entry, state):
@@ -117,6 +131,14 @@ def sync_stream(sf, catalog_entry, state):
     with metrics.record_counter(stream) as counter:
         try:
             sync_records(sf, catalog_entry, state, counter)
+            singer.write_state(state)
+        except TapSalesforceStreamUnavailableException as ex:
+            if counter.value:
+                LOGGER.critical("%s: Query failed after %s records; refusing to skip a partial stream. %s",
+                                stream, counter.value, ex)
+                raise
+            # Only an unavailable stream with no processed records is safe to skip.
+            LOGGER.warning("%s: Skipping stream for this sync. %s", stream, ex)
             singer.write_state(state)
         except RequestException as ex:
             raise Exception("{} Response: {}, (Stream: {})".format(
@@ -134,6 +156,7 @@ def sync_stream(sf, catalog_entry, state):
 def sync_records(sf, catalog_entry, state, counter):
     chunked_bookmark = singer_utils.strptime_with_tz(sf.get_start_date(state, catalog_entry))
     stream = catalog_entry['stream']
+    tap_stream_id = catalog_entry['tap_stream_id']
     schema = catalog_entry['schema']
     stream_alias = catalog_entry.get('stream_alias')
     catalog_metadata = metadata.to_map(catalog_entry['metadata'])
@@ -142,6 +165,22 @@ def sync_records(sf, catalog_entry, state, counter):
     activate_version_message = singer.ActivateVersionMessage(stream=(stream_alias or stream),
                                                              version=stream_version)
     replication_key_value = None
+
+    # Defer new-version activation until the query yields a record, so an
+    # unavailable stream cannot replace a target's existing snapshot. For
+    # full-table streams, the completion marker distinguishes later snapshots
+    # (which activate only after the query completes) from the first snapshot.
+    # A successful empty query still activates at completion; a query that
+    # raises before yielding does not activate a new version.
+    existing_stream_version = get_existing_stream_version(state, tap_stream_id)
+    completed_full_table_sync = state.get('completed_full_table_syncs', {}).get(tap_stream_id)
+    initial_full_table_sync = (
+        not replication_key and
+        existing_stream_version is None and
+        not completed_full_table_sync
+    )
+    initial_incremental_sync = bool(replication_key and existing_stream_version is None)
+    activate_version_written = False
 
     start_time = singer_utils.now()
 
@@ -152,6 +191,11 @@ def sync_records(sf, catalog_entry, state, counter):
         with Transformer(pre_hook=transform_bulk_data_hook) as transformer:
             rec = transformer.transform(rec, schema)
         rec = fix_record_loosetype(rec, schema)
+        if (initial_full_table_sync or initial_incremental_sync) and not activate_version_written:
+            if initial_incremental_sync:
+                state = set_stream_version(catalog_entry, state, stream_version)
+            singer.write_message(activate_version_message)
+            activate_version_written = True
         singer.write_message(
             singer.RecordMessage(
                 stream=(
@@ -188,6 +232,11 @@ def sync_records(sf, catalog_entry, state, counter):
     if not replication_key:
         singer.write_message(activate_version_message)
         state = set_stream_version(catalog_entry, state, None)
+        state.setdefault('completed_full_table_syncs', {})[tap_stream_id] = True
+    elif initial_incremental_sync:
+        if not activate_version_written:
+            state = set_stream_version(catalog_entry, state, stream_version)
+            singer.write_message(activate_version_message)
 
     # If pk_chunking is set, and selected streams has replication key then only write a bookmark at the end
     if sf.pk_chunking and replication_key:
