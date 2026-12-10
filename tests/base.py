@@ -166,7 +166,6 @@ class SalesforceBaseTest(BaseCase):
             'AssignedResourceFeed': default,  # new
             'AssignmentRule': default,
             'AssociatedLocation': default,
-            'AssociatedLocationHistory': incremental_created_date,
             'AsyncApexJob': incremental_created_date,
             'AsyncOperationLog': default,  # new
             'Attachment': default,
@@ -1080,7 +1079,6 @@ class SalesforceBaseTest(BaseCase):
             'DeliveryEstimationSetupShare': incremental_last_modified,
             'ConvIntelligenceSignalSubRule': default,
             'ConvIntelligenceSignalRule': default,
-            'ExtlClntAppSampleSettings': default,
             'ExtlClntAppOauthPlcyCnfg': default,
             'ExtlClntAppOauthSettings': default,
             'ExtlClntAppOauthSetCustmScp': default,
@@ -1088,7 +1086,6 @@ class SalesforceBaseTest(BaseCase):
             'LocationShippingCarrierMethodShare': incremental_last_modified,
             'ExternalClientApplication': default,
             'LocationShippingCarrierMethodHistory': incremental_created_date,
-            'ExtlClntAppSamplePlcyCnfg': default,
             'DeliveryEstimationSetupFeed': default,
             'ExtlClntAppOauthPlcyCustmScp': default,
             'ExtlClntAppOauthSetAttr': default,

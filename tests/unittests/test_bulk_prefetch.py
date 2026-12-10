@@ -90,9 +90,9 @@ class FakeBulkServer:
         self.events.append(('read_end', catalog_entry['stream']))
 
 
-def bulk_patches(server, create_job=None):
+def bulk_patches(server, create_job=None, quota_check=None):
     return [
-        mock.patch('tap_salesforce.salesforce.Bulk.check_bulk_quota_usage'),
+        mock.patch('tap_salesforce.salesforce.Bulk.check_bulk_quota_usage', side_effect=quota_check),
         mock.patch('tap_salesforce.salesforce.Bulk._create_job', side_effect=create_job or server.create_job),
         mock.patch('tap_salesforce.salesforce.Bulk._add_batch', side_effect=server.add_batch),
         mock.patch('tap_salesforce.salesforce.Bulk._close_job', side_effect=server.close_job),
@@ -102,11 +102,11 @@ def bulk_patches(server, create_job=None):
     ]
 
 
-def run_sync(streams, server, create_job=None, state=None, **sf_kwargs):
+def run_sync(streams, server, create_job=None, state=None, quota_check=None, **sf_kwargs):
     sf = Salesforce(default_start_date='2020-01-01T00:00:00Z', api_type='BULK', **sf_kwargs)
     out = io.StringIO()
     with contextlib.ExitStack() as stack:
-        for patch in bulk_patches(server, create_job):
+        for patch in bulk_patches(server, create_job, quota_check):
             stack.enter_context(patch)
         stack.enter_context(contextlib.redirect_stdout(out))
         try:
@@ -527,19 +527,16 @@ class TestBulkPrefetch(unittest.TestCase):
         self.assertEqual(server.created, ['S0'])
 
     def test_quota_error_of_the_prefetch_is_not_swallowed(self):
-        """The foreground check passed, the prefetch check (made later or concurrently) found the
-        quota exceeded: the stream must stop, not submit a job without another check."""
+        """The prefetch is the only quota check of a prefetched stream. When it finds the quota
+        exceeded, the stream must stop, not submit a job without another check."""
         server = FakeBulkServer()
         quota_calls = []
 
         def quota_check(*_):
             quota_calls.append(threading.current_thread().name)
-            if threading.current_thread().name == 'bulk-prefetch-http':
-                raise TapSalesforceQuotaExceededException('quota used up')
+            raise TapSalesforceQuotaExceededException('quota used up')
 
-        patches = bulk_patches(server)
-        patches[0] = mock.patch('tap_salesforce.salesforce.Bulk.check_bulk_quota_usage',
-                                side_effect=quota_check)
+        patches = bulk_patches(server, quota_check=quota_check)
         sf = Salesforce(default_start_date='2020-01-01T00:00:00Z', api_type='BULK',
                         bulk_prefetch_streams=1)
         out = io.StringIO()
@@ -553,7 +550,7 @@ class TestBulkPrefetch(unittest.TestCase):
                     do_sync(sf, {'streams': self.streams[:1]}, {})
             finally:
                 sf.close()
-        self.assertIn('MainThread', quota_calls)  # the foreground check did pass
+        self.assertEqual(quota_calls, ['bulk-prefetch-http'])  # checked once, by the prefetch
         self.assertEqual(server.created, [])  # and no job was submitted afterwards
         self.assertEqual(out.getvalue().count('"type": "RECORD"'), 0)
 
@@ -641,6 +638,16 @@ class TestBulkPrefetch(unittest.TestCase):
                 mock.patch.object(client, '_close_job'):
             with self.assertRaisesRegex(TapSalesforceSubmissionUnknown, 'Server busy'):
                 client.submit_query_job(make_entry('S0'), '2020-01-01T00:00:00Z')
+
+    def test_each_stream_checks_the_quota_once_with_or_without_prefetch(self):
+        """A prefetched stream was already checked by the prefetch, so reading it must not make
+        a second /limits request."""
+        for prefetch in (0, 2):
+            with self.subTest(bulk_prefetch_streams=prefetch):
+                checks = []
+                run_sync(self.streams, FakeBulkServer(), bulk_prefetch_streams=prefetch,
+                         quota_check=lambda *args: checks.append(args))
+                self.assertEqual(len(checks), len(self.streams))
 
     def test_prefetch_does_not_submit_past_the_per_run_quota(self):
         """quota_percent_per_run counts the jobs this run has started, also those not read yet,

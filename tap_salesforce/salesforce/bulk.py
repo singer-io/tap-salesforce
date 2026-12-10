@@ -66,9 +66,13 @@ class Bulk():
         return True
 
     def query(self, catalog_entry, state):
-        self.check_bulk_quota_usage()
+        prefetched = self.sf.take_prefetched_bulk_job(catalog_entry['stream'])
+        if not prefetched:
+            # A prefetched job was already checked, against the jobs started so far, which is
+            # never fewer than the jobs read to the end. Checking again would repeat /limits.
+            self.check_bulk_quota_usage()
 
-        for record in self._bulk_query(catalog_entry, state):
+        for record in self._bulk_query(catalog_entry, state, prefetched):
             yield record
 
         self.sf.jobs_completed += 1
@@ -117,10 +121,9 @@ class Bulk():
                 "Retried more" in failure_message or \
                 "Failed to write query result" in failure_message
 
-    def _bulk_query(self, catalog_entry, state):
+    def _bulk_query(self, catalog_entry, state, prefetched=None):
         start_date = self.sf.get_start_date(state, catalog_entry)
 
-        prefetched = self.sf.take_prefetched_bulk_job(catalog_entry['stream'])
         if prefetched:
             job_id, batch_id, batch_status = prefetched
             if batch_status is None: # the prefetch could not wait for the batch, do it here
