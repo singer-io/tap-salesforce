@@ -11,3 +11,9 @@ class TapSalesforceBulkAPIDisabledException(TapSalesforceException):
 
 class Client406Error(Exception):
     pass
+
+class TapSalesforcePrefetchStopped(TapSalesforceException):
+    pass
+
+class TapSalesforceSubmissionUnknown(TapSalesforceException):
+    """Adding the batch failed in a way that does not show whether Salesforce created it."""

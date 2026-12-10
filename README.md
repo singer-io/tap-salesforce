@@ -31,7 +31,8 @@ $ tap-salesforce --config config.json --properties properties.json --state state
   "start_date": "2017-11-02T00:00:00Z",
   "api_type": "BULK",
   "select_fields_by_default": true,
-  "lookback_window": 10
+  "lookback_window": 10,
+  "bulk_prefetch_streams": 3
 }
 ```
 
@@ -64,6 +65,12 @@ The `start_date` is used by the tap as a bound on SOQL queries when searching fo
 The `api_type` is used to switch the behavior of the tap between using Salesforce's "REST" and "BULK" APIs. When new fields are discovered in Salesforce objects, the `select_fields_by_default` key describes whether or not the tap will select those fields by default.
 
 The `lookback_window` (in seconds) subtracts the desired amount of seconds from the bookmark to sync past data. Recommended value: 10 seconds.
+
+The optional `bulk_prefetch_streams` (whole number `0`-`10`, default `3`, `BULK` only; a numeric string such as `"3"` is accepted) makes the tap submit the Bulk jobs of the next N streams while the current stream is being read, so the wait for Salesforce to build each export overlaps with reading. Set it to `0` to run one Bulk job at a time.
+
+- Streams are still read and written one at a time in catalog order, with the same output, state and number of Bulk jobs.
+- Up to N+1 Bulk queries run at the same time (4 by default), so lower the value if the org runs other Bulk workloads.
+- `quota_percent_per_run` also counts the jobs the look-ahead has already started, so it stops submitting at the limit like the serial path.
 
 ## Run Discovery
 
