@@ -464,6 +464,7 @@ class TestBulkPrefetch(unittest.TestCase):
 
         self.assertEqual(views, [(None, True)])  # the state of the moment of the snapshot
         self.assertEqual(submissions.snapshot('S0'), (('job', 'batch'), False))
+
     def test_state_machine_of_a_submission(self):
         # pylint: disable=protected-access
         submissions = bulk_prefetch._Submissions()
@@ -668,7 +669,8 @@ class TestBulkPrefetch(unittest.TestCase):
             sf.instance_url = 'https://example.invalid'
             try:
                 sf.prefetch_bulk_jobs(streams, {})
-                time.sleep(0.5)
+                wait_until(lambda: len(server.created) >= 3)
+                time.sleep(0.3)  # long enough for an unwanted fourth job to show up
                 # max jobs per run = int(2% of 100) = 2; the check refuses when more than 2 were started
                 self.assertEqual(len(server.created), 3)
                 with self.assertRaisesRegex(TapSalesforceQuotaExceededException, 'allotted quota'):
