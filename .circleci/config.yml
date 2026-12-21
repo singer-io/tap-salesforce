@@ -81,6 +81,7 @@ jobs:
             mkdir /tmp/${CIRCLE_PROJECT_REPONAME}
             export STITCH_CONFIG_DIR=/tmp/${CIRCLE_PROJECT_REPONAME}
             source /usr/local/share/virtualenvs/tap-tester/bin/activate
+            uv pip install .
             << parameters.test_command >>
       - slack/notify-on-failure:
           only_for_branches: master
