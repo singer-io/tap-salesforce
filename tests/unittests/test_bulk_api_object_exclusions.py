@@ -412,7 +412,7 @@ class TestBulkQueryRestFallback(unittest.TestCase):
         duplicates, so query() must re-raise instead of retrying via REST
         once anything has already been yielded for this stream."""
 
-        def fake_bulk_query(_catalog_entry, _state):
+        def fake_bulk_query(_catalog_entry, _state, _prefetched=None):
             yield {"Id": "1"}
             raise TapSalesforceBulkObjectNotSupportedException(
                 "AccountShare: Entity 'AccountShare' is not supported by the Bulk API.")
@@ -613,7 +613,7 @@ class TestBulkQuerySkipsOnStreamUnavailable(unittest.TestCase):
         silently truncating a partially-synced stream without surfacing an
         error."""
 
-        def fake_bulk_query(_catalog_entry, _state):
+        def fake_bulk_query(_catalog_entry, _state, _prefetched=None):
             yield {"Id": "1"}
             raise TapSalesforceStreamUnavailableException("DatacloudCompany: boom")
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.13.0
+  - Add the `bulk_prefetch_streams` setting (SAC-32732), default `3` (whole number 0-10, `0` turns it off). An asyncio event loop submits the Bulk jobs of the next streams and polls them while the current stream is read, so the wait for Salesforce to build each export overlaps with reading. Streams are still read and written one at a time in catalog order, with the same records, state and number of Bulk jobs. [#230](https://github.com/singer-io/tap-salesforce/pull/230)
+  - Guard the shared REST request counter with a lock, since the prefetch thread now makes requests too.
+  - `quota_percent_per_run` now counts the Bulk jobs a run has started (including look-ahead jobs). A prefetched stream is checked once, when its job is submitted, so the look-ahead adds no extra `/limits` request per stream.
+  - Submitting a Bulk job now closes the job if adding its batch fails, and an `add_batch` failure that does not show whether Salesforce created the batch (lost connection, timeout, 5xx) raises `TapSalesforceSubmissionUnknown` instead of the original error (also with `bulk_prefetch_streams` set to `0`, so `0` keeps the previous sync results but not the previous error handling of a failed `add_batch`).
+  - Fix `OverflowError` from `csv.field_size_limit` on platforms where a C long is 32 bits (Windows); the limit falls back to 2^31 - 1.
+
 ## 2.12.0
   - Activate and persist incremental versions when resuming chunked Bulk jobs, including interruptions after an empty first chunk. Keep discovery checks for feature-gated streams whenever an independent org describe exposes them.
   - Preserve existing full-table versions during state preparation, but clear prior incremental versions when switching to full-table so the new version activates before the first record and after completion. Track completed full-table syncs separately, migrating legacy stream bookmark entries as completed snapshots, so later snapshots activate only after successful completion. [#219](https://github.com/singer-io/tap-salesforce/pull/219)
