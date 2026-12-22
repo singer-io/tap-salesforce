@@ -166,6 +166,7 @@ class SalesforceBaseTest(BaseCase):
             'AssignedResourceFeed': default,  # new
             'AssignmentRule': default,
             'AssociatedLocation': default,
+            # 'AssociatedLocationHistory': incremental_created_date,  # Removed 12/14/26
             'AsyncApexJob': incremental_created_date,
             'AsyncOperationLog': default,  # new
             'Attachment': default,
@@ -1079,6 +1080,7 @@ class SalesforceBaseTest(BaseCase):
             'DeliveryEstimationSetupShare': incremental_last_modified,
             'ConvIntelligenceSignalSubRule': default,
             'ConvIntelligenceSignalRule': default,
+            # 'ExtlClntAppSampleSettings': default,  # Removed 12/14/26
             'ExtlClntAppOauthPlcyCnfg': default,
             'ExtlClntAppOauthSettings': default,
             'ExtlClntAppOauthSetCustmScp': default,
@@ -1086,6 +1088,7 @@ class SalesforceBaseTest(BaseCase):
             'LocationShippingCarrierMethodShare': incremental_last_modified,
             'ExternalClientApplication': default,
             'LocationShippingCarrierMethodHistory': incremental_created_date,
+            # 'ExtlClntAppSamplePlcyCnfg': default,  # Removed 12/14/26
             'DeliveryEstimationSetupFeed': default,
             'ExtlClntAppOauthPlcyCustmScp': default,
             'ExtlClntAppOauthSetAttr': default,
@@ -1094,7 +1097,24 @@ class SalesforceBaseTest(BaseCase):
             # Added on 10/24/25
             'AddressHistory': incremental_created_date,
             'OrgMetric': default,
-            'OrgMetricScanSummary': default
+            'OrgMetricScanSummary': default,
+            # Added 12/14/26
+            'CustomReportType': default,
+            'LicenseDefinitionCustomPermission': default,
+            'ListEmailSentResult': default,
+            'LiveAgentSession': default,
+            'LiveAgentSessionHistory': incremental_created_date,
+            'LiveAgentSessionShare': incremental_last_modified,
+            'LiveChatTranscript': default,
+            'LiveChatTranscriptEvent': default,
+            'LiveChatTranscriptFeed': default,
+            'LiveChatTranscriptHistory': incremental_created_date,
+            'LiveChatTranscriptShare': incremental_last_modified,
+            'LiveChatVisitor': default,
+            'MobilePushServiceDevice': default,
+            'PackageConversion': default,
+            'RetentionStoreUsage': default,
+            'RetentionStoreUsageShare': incremental_last_modified,
         }
 
     def rest_only_streams(self):
