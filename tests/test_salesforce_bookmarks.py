@@ -12,9 +12,11 @@ class SFBookmarkTest(BookmarkTest, SFBaseTest):
     @staticmethod
     def streams_to_test():
         return {
-            'User',
-            'Publisher',
-            'AppDefinition',
+            'Folder',         # INCREMENTAL
+            'Group',          # INCREMENTAL
+            'User',           # INCREMENTAL
+            'Publisher',      # FULL
+            'AppDefinition',  # FULL
         }
 
     bookmark_format ="%Y-%m-%dT%H:%M:%S.%fZ"

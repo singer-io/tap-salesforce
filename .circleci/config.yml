@@ -322,3 +322,12 @@ workflows:
   #           branches:
   #             only:
   #               - master
+  build_weekly_3:
+    <<: *commit_jobs
+    triggers:
+      - schedule:
+          cron: "0 0 * * 0,3,6"
+          filters:
+            branches:
+              only:
+                - master
