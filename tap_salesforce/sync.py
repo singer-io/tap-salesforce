@@ -1,4 +1,6 @@
+import datetime
 import time
+import ciso8601
 import singer
 import singer.utils as singer_utils
 from singer import Transformer, metadata, metrics
@@ -10,6 +12,33 @@ from tap_salesforce.salesforce.exceptions import TapSalesforceStreamUnavailableE
 LOGGER = singer.get_logger()
 
 BLACKLISTED_FIELDS = set(['attributes'])
+
+# The state is written after this many records instead of after every record. After a failure
+# the next run re-reads at most this many records, which is safe because the bookmark is a ">="
+# on an ordered key.
+STATE_WRITE_INTERVAL = 1000
+
+def parse_datetime(value):
+    """Parse a timestamp into a UTC datetime like singer's strptime_to_utc, but much faster.
+    Falls back to dateutil for formats ciso8601 does not accept."""
+    try:
+        parsed = ciso8601.parse_datetime(value)
+    except ValueError:
+        return singer_utils.strptime_to_utc(value)
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=datetime.timezone.utc)
+    return parsed.astimezone(datetime.timezone.utc)
+
+class SalesforceTransformer(Transformer):
+    """Transformer that parses date-time values with parse_datetime instead of dateutil."""
+    def _transform_datetime(self, value):
+        if value is None or value == "":
+            return None
+        try:
+            return singer_utils.strftime(parse_datetime(value))
+        except Exception as ex:  # pylint: disable=broad-except
+            LOGGER.warning("%s, (%s)", ex, value)
+            return None
 
 def remove_blacklisted_fields(data):
     return {k: v for k, v in data.items() if k not in BLACKLISTED_FIELDS}
@@ -86,7 +115,7 @@ def resume_syncing_bulk_query(sf, catalog_entry, job_id, state, counter):
 
     # Iterate over the remaining batches, removing them once they are synced
     for batch_id in batch_ids[:]:
-        with Transformer(pre_hook=transform_bulk_data_hook) as transformer:
+        with SalesforceTransformer(pre_hook=transform_bulk_data_hook) as transformer:
             for rec in bulk.get_batch_results(job_id, batch_id, catalog_entry):
                 counter.increment()
                 rec = transformer.transform(rec, schema)
@@ -106,9 +135,9 @@ def resume_syncing_bulk_query(sf, catalog_entry, job_id, state, counter):
                     allow_nan=True)
 
                 # Update bookmark if necessary
-                replication_key_value = replication_key and singer_utils.strptime_with_tz(rec[replication_key])
+                replication_key_value = replication_key and parse_datetime(rec[replication_key])
                 if replication_key_value and replication_key_value <= start_time and replication_key_value > current_bookmark:
-                    current_bookmark = singer_utils.strptime_with_tz(rec[replication_key])
+                    current_bookmark = replication_key_value
 
         state = singer.set_bookmark(state,
                                     catalog_entry['tap_stream_id'],
@@ -186,49 +215,59 @@ def sync_records(sf, catalog_entry, state, counter):
 
     LOGGER.info('Syncing Salesforce data for stream %s', stream)
 
-    for rec in sf.query(catalog_entry, state):
-        counter.increment()
-        with Transformer(pre_hook=transform_bulk_data_hook) as transformer:
-            rec = transformer.transform(rec, schema)
-        rec = fix_record_loosetype(rec, schema)
-        if (initial_full_table_sync or initial_incremental_sync) and not activate_version_written:
-            if initial_incremental_sync:
-                state = set_stream_version(catalog_entry, state, stream_version)
-            singer.write_message(activate_version_message)
-            activate_version_written = True
-        singer.write_message(
-            singer.RecordMessage(
-                stream=(
-                    stream_alias or stream),
-                record=rec,
-                version=stream_version,
-                time_extracted=start_time),
-            allow_nan=True)
+    records_since_state_write = 0
+    try:
+        for rec in sf.query(catalog_entry, state):
+            counter.increment()
+            with SalesforceTransformer(pre_hook=transform_bulk_data_hook) as transformer:
+                rec = transformer.transform(rec, schema)
+            rec = fix_record_loosetype(rec, schema)
+            if (initial_full_table_sync or initial_incremental_sync) and not activate_version_written:
+                if initial_incremental_sync:
+                    state = set_stream_version(catalog_entry, state, stream_version)
+                singer.write_message(activate_version_message)
+                activate_version_written = True
+            singer.write_message(
+                singer.RecordMessage(
+                    stream=(
+                        stream_alias or stream),
+                    record=rec,
+                    version=stream_version,
+                    time_extracted=start_time),
+                allow_nan=True)
 
-        replication_key_value = replication_key and singer_utils.strptime_with_tz(rec[replication_key])
+            replication_key_value = replication_key and parse_datetime(rec[replication_key])
 
-        if sf.pk_chunking:
-            if replication_key_value and replication_key_value <= start_time and replication_key_value > chunked_bookmark:
-                # Replace the highest seen bookmark and save the state in case we need to resume later
-                chunked_bookmark = singer_utils.strptime_with_tz(rec[replication_key])
+            if sf.pk_chunking:
+                if replication_key_value and replication_key_value <= start_time and replication_key_value > chunked_bookmark:
+                    # Replace the highest seen bookmark; the state is written below in case we need to resume later
+                    chunked_bookmark = replication_key_value
+                    state = singer.set_bookmark(
+                        state,
+                        catalog_entry['tap_stream_id'],
+                        'JobHighestBookmarkSeen',
+                        singer_utils.strftime(chunked_bookmark))
+            # Before writing a bookmark, make sure Salesforce has not given us a
+            # record with one outside our range
+            elif replication_key_value and replication_key_value <= start_time:
                 state = singer.set_bookmark(
                     state,
                     catalog_entry['tap_stream_id'],
-                    'JobHighestBookmarkSeen',
-                    singer_utils.strftime(chunked_bookmark))
-                singer.write_state(state)
-        # Before writing a bookmark, make sure Salesforce has not given us a
-        # record with one outside our range
-        elif replication_key_value and replication_key_value <= start_time:
-            state = singer.set_bookmark(
-                state,
-                catalog_entry['tap_stream_id'],
-                replication_key,
-                rec[replication_key])
-            singer.write_state(state)
+                    replication_key,
+                    rec[replication_key])
 
-        # Tables with no replication_key will send an
-        # activate_version message for the next sync
+            records_since_state_write += 1
+            if replication_key and records_since_state_write >= STATE_WRITE_INTERVAL:
+                singer.write_state(state)
+                records_since_state_write = 0
+    except Exception:
+        # Checkpoint the records already written before the stream fails
+        if replication_key and records_since_state_write:
+            singer.write_state(state)
+        raise
+
+    # Tables with no replication_key will send an
+    # activate_version message for the next sync
     if not replication_key:
         singer.write_message(activate_version_message)
         state = set_stream_version(catalog_entry, state, None)

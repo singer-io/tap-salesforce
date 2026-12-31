@@ -3,13 +3,14 @@
 from setuptools import setup
 
 setup(name='tap-salesforce',
-      version='2.13.0',
+      version='2.13.1',
       description='Singer.io tap for extracting data from the Salesforce API',
       author='Stitch',
       url='https://singer.io',
       classifiers=['Programming Language :: Python :: 3 :: Only'],
       py_modules=['tap_salesforce'],
       install_requires=[
+          'ciso8601>=2.3.1,<3',
           'requests==2.33.0',
           'singer-python==6.8.0',
           'xmltodict==1.0.2',
