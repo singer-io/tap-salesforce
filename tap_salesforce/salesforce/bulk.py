@@ -4,6 +4,7 @@ import json
 import sys
 import time
 import tempfile
+import backoff
 import singer
 import singer.utils as singer_utils
 from singer import metrics
@@ -24,6 +25,7 @@ PK_CHUNKED_BATCH_STATUS_POLLING_SLEEP = 60
 ITER_CHUNK_SIZE = 1024
 DEFAULT_CHUNK_SIZE = 100000 # Max is 250000
 MAX_RETRIES = 4
+RESULT_DOWNLOAD_MAX_TRIES = 3
 LOGGER = singer.get_logger()
 
 
@@ -536,16 +538,9 @@ class Bulk():
         for result in batch_result_list['result']:
             endpoint = "job/{}/batch/{}/result/{}".format(job_id, batch_id, result)
             url = self.bulk_url.format(self.sf.instance_url, API_VERSION, endpoint)
-            # re-read per file: the login timer rotates access_token mid-download
-            headers = self._get_bulk_headers()
-            headers['Content-Type'] = 'text/csv'
 
             with tempfile.NamedTemporaryFile(mode="w+", encoding="utf8", newline="") as csv_file:
-                resp = self.sf._make_request('GET', url, headers=headers, stream=True)
-                for chunk in resp.iter_content(chunk_size=ITER_CHUNK_SIZE, decode_unicode=True):
-                    if chunk:
-                        # Replace any NULL bytes in the chunk so it can be safely given to the CSV reader
-                        csv_file.write(chunk.replace('\0', ''))
+                self._download_result_file(url, csv_file)
 
                 csv_file.seek(0)
                 csv_reader = csv.reader(csv_file,
@@ -557,6 +552,26 @@ class Bulk():
                 for line in csv_reader:
                     rec = dict(zip(column_name_list, line))
                     yield rec
+
+    @backoff.on_exception(backoff.expo,
+                          (requests.exceptions.ConnectionError, requests.exceptions.Timeout,
+                           requests.exceptions.ChunkedEncodingError),
+                          max_tries=RESULT_DOWNLOAD_MAX_TRIES,
+                          factor=2)
+    def _download_result_file(self, url, csv_file):
+        """Download one result file into csv_file, starting over if the connection breaks or stalls mid-download.
+        _make_request only retries until the response headers arrive, and a result can be up to 1 GB.
+        Nothing is read from the file until the download is complete, so a restart cannot emit records twice."""
+        csv_file.seek(0)
+        csv_file.truncate()
+        # re-read per attempt: the login timer rotates access_token mid-download
+        headers = self._get_bulk_headers()
+        headers['Content-Type'] = 'text/csv'
+        resp = self.sf._make_request('GET', url, headers=headers, stream=True)
+        for chunk in resp.iter_content(chunk_size=ITER_CHUNK_SIZE, decode_unicode=True):
+            if chunk:
+                # Replace any NULL bytes in the chunk so it can be safely given to the CSV reader
+                csv_file.write(chunk.replace('\0', ''))
 
     def _close_job(self, job_id):
         endpoint = "job/{}".format(job_id)

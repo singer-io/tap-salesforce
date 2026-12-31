@@ -1,5 +1,8 @@
 # Changelog
 
+## 2.13.2
+  - Retry a Bulk query result file that breaks or stalls mid-download (up to 3 attempts, exponential backoff) instead of failing the whole stream. Result files can be up to 1 GB, and `_make_request` only retried until the response headers arrived. A file is only read after it is fully downloaded, so a retry cannot emit records twice; a download that keeps failing still fails the stream as before.
+
 ## 2.13.0
   - Add the `bulk_prefetch_streams` setting (SAC-32732), default `3` (whole number 0-10, `0` turns it off). An asyncio event loop submits the Bulk jobs of the next streams and polls them while the current stream is read, so the wait for Salesforce to build each export overlaps with reading. Streams are still read and written one at a time in catalog order, with the same records, state and number of Bulk jobs. [#230](https://github.com/singer-io/tap-salesforce/pull/230)
   - Guard the shared REST request counter with a lock, since the prefetch thread now makes requests too.
