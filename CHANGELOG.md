@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.13.1
+  - Read records faster (SAC-32732). Date-time values and the replication key of each record are now parsed with `ciso8601` instead of `dateutil` (singer-python's default), with a `dateutil` fallback for formats `ciso8601` does not accept, so the output is unchanged. `ciso8601` is already installed as a dependency of singer-python and is now declared explicitly.
+  - Write the state every 1,000 records instead of after every record. The final state of each stream is still written when the stream ends, and the pending state is written when a stream fails with an error. If the process is killed, the next run re-reads at most about 1,000 extra records.
+
 ## 2.13.0
   - Add the `bulk_prefetch_streams` setting (SAC-32732), default `3` (whole number 0-10, `0` turns it off). An asyncio event loop submits the Bulk jobs of the next streams and polls them while the current stream is read, so the wait for Salesforce to build each export overlaps with reading. Streams are still read and written one at a time in catalog order, with the same records, state and number of Bulk jobs. [#230](https://github.com/singer-io/tap-salesforce/pull/230)
   - Guard the shared REST request counter with a lock, since the prefetch thread now makes requests too.
